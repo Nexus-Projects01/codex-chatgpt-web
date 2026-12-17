@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline/promises";
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { stdin, stdout } from "node:process";
 import { DEV_CHATGPT_CONNECTOR_NAME, loadConfig } from "../config";
 import {
@@ -429,7 +430,7 @@ export async function runDevCommand(args: string[]): Promise<void> {
         ...(transport ? { broker: transport.broker } : {}),
       },
     );
-    driver = new DevChatDriver(runtimeConfig, store, runtime.adapterFactory, process.cwd(), features);
+    driver = new DevChatDriver(runtimeConfig, store, runtime.adapterFactory, process.cwd(), features, join(runtimeStateRoot, "compaction-checkpoints.sqlite"));
     const opened = driver.open(name, requestedModel);
     if (requestedModel && opened.state.model !== requestedModel) {
       driver.setModel(opened.state, requestedModel);

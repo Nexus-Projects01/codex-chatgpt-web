@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { CompactionCheckpointStore } from "./compaction-checkpoint-store";
 import { decodeCompactionSummary, isReadableCompactionSummaryText, SUMMARY_PREFIX } from "../../responses/compaction";
 import type { CodexMessage, CodexParsedRequest } from "../../types";
 import { parseRequest } from "../../responses/parser";
@@ -18,6 +20,76 @@ interface CompletedCheckpoint {
 // that happens to look like a summary. A new process must not invent a missing handoff.
 const checkpoints = new Map<string, CompletedCheckpoint>();
 const MAX_CHECKPOINTS = 256;
+// Once a write fails, older rows may be stale. Do not read that file again in this process.
+const unavailableStores = new Set<string>();
+
+function memoryKey(parsed: CodexParsedRequest, key: string): string {
+  return JSON.stringify([parsed._compactionCheckpointStatePath ?? null, key]);
+}
+
+function withStore<T>(parsed: CodexParsedRequest, create: boolean, action: (store: CompactionCheckpointStore) => T): T | undefined {
+  const path = parsed._compactionCheckpointStatePath;
+  if (!path || unavailableStores.has(path) || (!create && !existsSync(path))) return undefined;
+  try {
+    const store = new CompactionCheckpointStore(path);
+    try { return action(store); } finally { store.close(); }
+  } catch (error) {
+    if (create) unavailableStores.add(path);
+    // Existing in-process provenance remains usable; a failed disk operation must not
+    // manufacture evidence or change the already completed Responses output.
+    console.warn(`[chatgpt-web] compaction checkpoint storage failed: ${error instanceof Error ? error.name : "unknown error"}`);
+    return undefined;
+  }
+}
+
+function serializeCheckpoint(checkpoint: CompletedCheckpoint) {
+  return { version: 1, ...checkpoint, sourceHashes: [...checkpoint.sourceHashes] };
+}
+
+function deserializeCheckpoint(value: unknown): CompletedCheckpoint | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const stored = value as Record<string, unknown>;
+  const hash = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+  const source = stored.source as ChatGptTurnUserRevision | undefined;
+  if (stored.version !== 1 || !hash(stored.summaryHash) || !Array.isArray(stored.sourceHashes)
+    || !stored.sourceHashes.length || !stored.sourceHashes.every(hash)
+    || !source || typeof source !== "object" || Array.isArray(source) || !("content" in source)
+    || [source.turnId, source.itemId, source.nativeTurnId].some(v => v !== undefined && typeof v !== "string")
+    || !stored.sourceHashes.includes(sourceDigest(source)) || typeof stored.sourceWasSyntheticInstruction !== "boolean") return undefined;
+  const task = stored.taskMessage as CodexMessage | undefined;
+  if (task !== undefined) {
+    if (!task || (task.role !== "user" && task.role !== "agentMessage") || !Number.isFinite(task.timestamp)
+      || (typeof task.content !== "string" && (!Array.isArray(task.content) || !task.content.every(part =>
+        part && ((part.type === "text" && typeof part.text === "string") || (part.type === "image" && typeof part.imageUrl === "string")))))
+      || typeof stored.taskItemId !== "string" || !stored.taskItemId
+      || (task.role === "user" && task.origin !== undefined && task.origin !== "codex_skill")
+      || (task.role === "agentMessage" && [task.author, task.recipient].some(v => v !== undefined && typeof v !== "string"))) return undefined;
+  } else if (stored.taskItemId !== undefined) return undefined;
+  return { summaryHash: stored.summaryHash, sourceHashes: new Set(stored.sourceHashes), source,
+    sourceWasSyntheticInstruction: stored.sourceWasSyntheticInstruction,
+    ...(task ? { taskMessage: task, taskItemId: stored.taskItemId as string } : {}) };
+}
+
+function readCheckpoint(parsed: CodexParsedRequest, key: string): CompletedCheckpoint | undefined {
+  return checkpoints.get(memoryKey(parsed, key)) ?? deserializeCheckpoint(withStore(parsed, false, store => store.read(key)));
+}
+
+function rememberCheckpoint(parsed: CodexParsedRequest, key: string, checkpoint: CompletedCheckpoint): void {
+  const localKey = memoryKey(parsed, key);
+  checkpoints.delete(localKey);
+  if (withStore(parsed, true, store => store.write(key, serializeCheckpoint(checkpoint))) === true) return;
+  checkpoints.set(localKey, checkpoint);
+  while (checkpoints.size > MAX_CHECKPOINTS) checkpoints.delete(checkpoints.keys().next().value!);
+}
+
+function checkpointScopes(parsed: CodexParsedRequest): string[] {
+  const path = parsed._compactionCheckpointStatePath ?? null;
+  const local = [...checkpoints.keys()].flatMap(key => {
+    const [namespace, scope] = JSON.parse(key) as [string | null, string];
+    return namespace === path ? [scope] : [];
+  });
+  return [...new Set([...local, ...(withStore(parsed, false, store => store.scopes()) ?? [])])];
+}
 
 function scope(parsed: CodexParsedRequest, identity: ChatGptTurnIdentity): string | undefined {
   if (!identity.threadId || !identity.turnId) return undefined;
@@ -79,14 +151,12 @@ export function rememberCompactionContinuation(
     // through an exact earlier completed checkpoint, never a newer steering instruction.
     || previous?.sourceWasSyntheticInstruction === true && previous.source.itemId === sources[0].itemId
       && sourceDigest(previous.source) === sourceDigest(sources[0]);
-  checkpoints.delete(key);
-  checkpoints.set(key, {
+  rememberCheckpoint(parsed, key, {
     summaryHash: digest(summary), sourceHashes: new Set(sources.map(sourceDigest)),
     source: structuredClone(sources[0]),
     sourceWasSyntheticInstruction,
     ...(taskMessage ? { taskMessage: structuredClone(taskMessage), taskItemId } : {}),
   });
-  while (checkpoints.size > MAX_CHECKPOINTS) checkpoints.delete(checkpoints.keys().next().value!);
 }
 
 /** Restore dropped native task context without changing authorization or raw request history. */
@@ -142,11 +212,14 @@ export function previousCompletedCompactionSource(
   identity: ChatGptTurnIdentity,
 ): ChatGptTurnUserRevision | undefined {
   const current = scope(parsed, identity);
-  if (!parsed._compactionRequest || !current || checkpoints.has(current)) return undefined;
+  if (!parsed._compactionRequest || !current || readCheckpoint(parsed, current)) return undefined;
   let source: ChatGptTurnUserRevision | undefined;
   // acceptedCheckpoint touches LRU order, so iterate a snapshot of the keys.
-  for (const key of [...checkpoints.keys()]) {
-    const [threadId, turnId] = JSON.parse(key) as string[];
+  for (const key of checkpointScopes(parsed)) {
+    let parts: unknown;
+    try { parts = JSON.parse(key); } catch { continue; }
+    if (!Array.isArray(parts) || typeof parts[0] !== "string" || typeof parts[1] !== "string") continue;
+    const [threadId, turnId] = parts;
     if (threadId !== identity.threadId || turnId === identity.turnId
       || key !== scope(parsed, { ...identity, turnId })) continue;
     const previous = acceptedCheckpoint(parsed, { ...identity, turnId });
@@ -162,10 +235,11 @@ function acceptedCheckpoint(
   identity: ChatGptTurnIdentity,
 ): { checkpoint: CompletedCheckpoint; summaryIndex: number } | undefined {
   const key = scope(parsed, identity);
-  const checkpoint = key ? checkpoints.get(key) : undefined;
-  if (!key || !checkpoint) return undefined;
+  if (!key) return undefined;
   const latest = latestCompactionSummary(parsed, identity);
-  return latest && acceptsSummary(key, checkpoint, latest.summary)
+  if (!latest) return undefined;
+  const checkpoint = readCheckpoint(parsed, key);
+  return checkpoint && acceptsSummary(parsed, key, checkpoint, latest.summary)
     ? { checkpoint, summaryIndex: latest.summaryIndex } : undefined;
 }
 
@@ -196,11 +270,12 @@ export function latestCompactionSummary(
   return undefined;
 }
 
-function acceptsSummary(key: string, checkpoint: CompletedCheckpoint, summary: string): boolean {
+function acceptsSummary(parsed: CodexParsedRequest, key: string, checkpoint: CompletedCheckpoint, summary: string): boolean {
   if (digest(summary) !== checkpoint.summaryHash) return false;
-  // A long-running continuation does not become invalid merely because time passed. Keep the
-  // bounded registry ordered by actual use instead of expiring a still-active native turn.
-  checkpoints.delete(key);
-  checkpoints.set(key, checkpoint);
+  // Keep in-memory provenance ordered by actual use and refresh durable retention only
+  // when the exact completed handoff still exists.
+  const localKey = memoryKey(parsed, key);
+  if (checkpoints.delete(localKey)) checkpoints.set(localKey, checkpoint);
+  else return withStore(parsed, false, store => store.touch(key, serializeCheckpoint(checkpoint))) === true;
   return true;
 }

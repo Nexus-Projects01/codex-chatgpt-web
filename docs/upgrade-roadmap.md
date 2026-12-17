@@ -47,7 +47,7 @@ A retenção remove os IDs mais antigos, preserva os prefixos de históricos viv
 
 O journal SQLite registra a identidade da execução antes de iniciar o navegador, os IDs de chamadas antes de expô-las ao Codex e o recebimento dos resultados canônicos antes de entregá-los ao broker. Usa WAL com `synchronous=FULL`. Após perda da sessão em memória, uma rodada terminal retida pode ser reproduzida somente para a mesma identidade, entrada e opções, sem nova submissão ao navegador. Rodadas com invocações não são reproduzidas a partir do banco. Uma execução interrompida ou com resultados incertos exige reconciliação explícita; a retentativa automática só é permitida quando a falha foi classificada como recuperável e há evidência dos resultados de todas as chamadas despachadas. O orçamento persistido admite até três retentativas automáticas, quatro tentativas no total.
 
-A compactação comprovada após o encerramento físico da sessão anterior autoriza a continuação com o hash do resumo exato e conserva os IDs das chamadas anteriores. Se o navegador já concluiu a resposta, a sessão ainda retida pode reaproveitar seu resultado. Não há restauração de abas, promessas, tokens, vínculos MCP ou ferramentas em andamento após reinício. O journal não garante execução única de efeitos externos nem deduplicação semântica entre revisões lógicas diferentes. A persistência de proveniência dos checkpoints continua na Fase 6. A geração é registrada, mas não há fencing de escritores concorrentes por geração; a implementação depende do encerramento físico e da serialização do proprietário no processo.
+A compactação comprovada após o encerramento físico da sessão anterior autoriza a continuação com o hash do resumo exato e conserva os IDs das chamadas anteriores. Se o navegador já concluiu a resposta, a sessão ainda retida pode reaproveitar seu resultado. Não há restauração de abas, promessas, tokens, vínculos MCP ou ferramentas em andamento após reinício. O journal não garante execução única de efeitos externos nem deduplicação semântica entre revisões lógicas diferentes. A persistência de proveniência dos checkpoints é detalhada na Fase 6. A geração é registrada, mas não há fencing de escritores concorrentes por geração; a implementação depende do encerramento físico e da serialização do proprietário no processo.
 
 O recurso fica desativado por padrão até validação em sessões reais. Para experimentar no PowerShell, configure `$env:CODEX_CHATGPT_WEB_EXECUTION_JOURNAL = '1'` somente no processo de desenvolvimento. O arquivo normal é `runtime/execution-journal.sqlite` dentro de `getConfigDir()`. O launcher DEV usa sua raiz de estado própria; o modo manual Zero Risk não utiliza o journal. Desativar a variável volta ao fluxo anterior, sem apagar o banco, mas também desativa as garantias adicionais de recuperação. Não altere a configuração durante uma execução pendente.
 
@@ -95,6 +95,20 @@ Os testes específicos de links simbólicos do core e launcher agora verificam a
 - Launcher: 443 aprovados, 6 ignorados e 1 falha em 450 testes. A falha continua restrita ao teste do instalador Windows, cujo script é bloqueado pela política de execução do PowerShell (`UnauthorizedAccess`). A política foi preservada.
 - A modularização foi limitada aos feeds e à identidade de turnos para manter a alteração revisável; execução autenticada ao vivo e validação nativa em macOS/Linux permanecem pendentes.
 
+## Fase 6 — checkpoints e compactação estruturada
+
+- A proveniência dos handoffs concluídos pode ser recuperada após reinício em um armazenamento SQLite separado, com WAL e sincronização FULL. O registro versionado conserva o hash do resumo exato, os hashes das revisões de origem e o contexto nativo restaurável de objetivos/delegações, isolados por perfil, thread, turno, modelo e esforço. O checksum detecta corrupção acidental do payload; não autentica modificações realizadas por terceiros no banco local.
+- O recurso é experimental e usa a mesma ativação manual do journal da Fase 2 (`CODEX_CHATGPT_WEB_EXECUTION_JOURNAL=1`). O arquivo de produção é `runtime/execution-journal.sqlite.checkpoints.sqlite`; o DEV utiliza `runtime/dev-chat/compaction-checkpoints.sqlite` dentro de seu perfil. Sem ativação, o registro em memória mantém o comportamento anterior. Zero Risk manual e previsões do compositor não usam esta persistência.
+- A retenção durável é de sete dias desde o último uso aceito, até 256 registros, 32 MiB de payloads totais e 2 MiB por registro. A substituição e a poda ocorrem em uma transação; registros expirados, corrompidos ou com estrutura inválida são rejeitados. Os limites são lógicos, sem garantia de tamanho físico do SQLite ou WAL.
+- Uma falha de escrita desativa a leitura do arquivo no processo afetado e permite continuar com o registro em memória. Após reinício, somente a última gravação efetivamente confirmada pode estar disponível, inclusive uma versão anterior se sua substituição falhou. Não há fencing entre processos nem restauração de sessões físicas, tokens, capacidades MCP ou invocações pendentes. O journal continua responsável pela evidência de execução.
+- Os formatos v1, v2 e memento, o limite de contexto, os checkpoints privados da Luna e os contratos de ferramentas permanecem inalterados.
+
+### Validação da Fase 6
+
+- Windows / Bun 1.4.0: typecheck aprovado; suíte core completa com 1.223 aprovados, 130 ignorados e 0 falhas, 10.730 asserções em 94 arquivos (259,54 s). Os 11 testes específicos cobrem reinício real de processo, isolamento, resumo exato, substituição, retenção, corrupção, falha de escrita, restauração de objetivos/delegações, precedência de steering e integração HTTP com e sem streaming.
+- Launcher: 443 aprovados, 6 ignorados, 1 falha em 450 testes. O teste do instalador Windows reproduziu o bloqueio ambiental preexistente do PowerShell (`UnauthorizedAccess`); a política não foi alterada.
+- A ativação continua experimental. Navegação autenticada real e execução nativa em macOS/Linux permanecem pendentes.
+
 ## Próximas fases
 
 | Fase | Escopo | Estado |
@@ -105,7 +119,7 @@ Os testes específicos de links simbólicos do core e launcher agora verificam a
 | 3 | Streaming orientado a eventos e compatibilidade Windows | Implementada; core aprovado; instalador PowerShell e outras plataformas pendentes |
 | 4 | Agendamento e concorrência, mantendo cinco abas | Implementada; core aprovado |
 | 5 | Modularização de componentes extensos | Implementada no fluxo de turnos; core aprovado |
-| 6 | Checkpoints e compactação estruturada | Pendente |
+| 6 | Checkpoints e compactação estruturada | Implementada experimentalmente; core aprovado; validação real pendente |
 | 7 | Dashboard, recursos e PT-BR | Pendente |
 | 8 | Validação multiplataforma e release | Pendente |
 

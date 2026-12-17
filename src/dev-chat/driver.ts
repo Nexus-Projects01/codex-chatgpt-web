@@ -418,6 +418,7 @@ export class DevChatDriver {
     readonly adapterFactory: AdapterFactory,
     readonly cwd = process.cwd(),
     readonly features: DevChatFeatures = DEFAULT_DEV_CHAT_FEATURES,
+    readonly checkpointStatePath = join(store.root, "runtime", "compaction-checkpoints.sqlite"),
   ) {}
 
   open(name: string, requestedModel?: DevChatModel): { state: DevChatState; created: boolean } {
@@ -518,6 +519,7 @@ export class DevChatDriver {
         body: JSON.stringify(body),
       }), this.config, this.adapterFactory, {
         rememberState: false,
+        checkpointStatePath: this.checkpointStatePath,
         onAdapterEvent: event => observeAdapterEvent(event, emit),
       });
       const envelope = await response.json() as ResponsesEnvelope;
@@ -634,7 +636,10 @@ export class DevChatDriver {
         instructions: DEV_CHAT_SYSTEM_INSTRUCTIONS,
         store: false,
       }),
-    }), this.config, this.adapterFactory);
+    }), this.config, this.adapterFactory, {
+      rememberState: false,
+      checkpointStatePath: this.checkpointStatePath,
+    });
     if (!response.ok) {
       let message = `DEV compaction failed with HTTP ${response.status}`;
       try {
