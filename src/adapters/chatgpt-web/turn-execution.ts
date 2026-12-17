@@ -1,15 +1,23 @@
-import { createHash } from "node:crypto";
 import type { AdapterEvent, CodexParsedRequest } from "../../types";
 import type { BrokerToolRequest } from "./turn-broker";
 import { ChatGptWebAdapterError, chatGptBrowserTabClosedError, chatGptTurnSupersededError } from "./adapter-error";
-import {
-  chatGptTurnUserRevisionHistory,
-  extractChatGptCompactionSourceRevision,
-  extractChatGptTurnIdentity,
-  extractChatGptTurnUserRevision,
-} from "./environment";
 import { ChatGptAdmissionQueue, MAX_CHATGPT_BROWSER_TABS, type ChatGptAdmissionTicket } from "./concurrency";
 import type { ChatGptExternalTurnProgress } from "./turn-progress";
+
+import type { ChatGptTextFeed, ChatGptTraceFeed } from "./turn-feeds";
+import type { ChatGptInstructionLineage } from "./turn-identity";
+
+// Preserve the established import surface while moving independent concerns into modules.
+export { ChatGptTextFeed, ChatGptTraceFeed, type ChatGptTraceEvent } from "./turn-feeds";
+export {
+  chatGptTurnExecutionKey,
+  chatGptInstructionLineage,
+  chatGptTurnRoundKey,
+  chatGptTurnRetryKey,
+  chatGptThreadOwnershipKey,
+  chatGptCompactionSourceExecutionKey,
+  type ChatGptInstructionLineage,
+} from "./turn-identity";
 
 function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
@@ -40,116 +48,6 @@ export type ChatGptBrowserOutcome =
   | { type: "final"; answer: string }
   | { type: "error"; error: Error };
 
-export interface ChatGptTraceEvent {
-  kind: "reasoning" | "commentary";
-  text: string;
-  continuation?: boolean;
-}
-
-interface TraceWaiter {
-  resolve: () => void;
-  reject: (error: Error) => void;
-  signal?: AbortSignal;
-  onAbort?: () => void;
-}
-
-export class ChatGptTraceFeed {
-  private readonly queued: ChatGptTraceEvent[] = [];
-  private readonly waiters = new Set<TraceWaiter>();
-  private readonly progressObservers = new Set<() => void>();
-
-  observeProgress(observer: () => void): () => void {
-    this.progressObservers.add(observer);
-    return () => { this.progressObservers.delete(observer); };
-  }
-
-  recordProgress(): void {
-    for (const observer of this.progressObservers) observer();
-  }
-
-  push(event: ChatGptTraceEvent): void {
-    const normalized = event.continuation ? event.text : event.text.trim();
-    if (!normalized) return;
-    this.recordProgress();
-    const normalizedEvent = { ...event, text: normalized };
-    this.queued.push(normalizedEvent);
-    const waiter = this.waiters.values().next().value as TraceWaiter | undefined;
-    if (!waiter) return;
-    this.waiters.delete(waiter);
-    if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
-    waiter.resolve();
-  }
-
-  drain(): ChatGptTraceEvent[] {
-    return this.queued.splice(0);
-  }
-
-  wait(signal?: AbortSignal): Promise<void> {
-    if (this.queued.length > 0) return Promise.resolve();
-    if (signal?.aborted) return Promise.reject(new DOMException("trace wait aborted", "AbortError"));
-    return new Promise<void>((resolveWait, rejectWait) => {
-      const waiter: TraceWaiter = { resolve: resolveWait, reject: rejectWait, ...(signal ? { signal } : {}) };
-      if (signal) {
-        waiter.onAbort = () => {
-          this.waiters.delete(waiter);
-          rejectWait(new DOMException("trace wait aborted", "AbortError"));
-        };
-        signal.addEventListener("abort", waiter.onAbort, { once: true });
-      }
-      this.waiters.add(waiter);
-    });
-  }
-}
-
-interface TextWaiter {
-  resolve: () => void;
-  reject: (error: Error) => void;
-  signal?: AbortSignal;
-  onAbort?: () => void;
-}
-
-/** Append-only browser Markdown feed. Waiters are notifications; `drain` owns consumption. */
-export class ChatGptTextFeed {
-  private readonly queued: string[] = [];
-  private readonly waiters = new Set<TextWaiter>();
-  private text = "";
-
-  push(delta: string): void {
-    if (!delta) return;
-    this.text += delta;
-    this.queued.push(delta);
-    const waiter = this.waiters.values().next().value as TextWaiter | undefined;
-    if (!waiter) return;
-    this.waiters.delete(waiter);
-    if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
-    waiter.resolve();
-  }
-
-  drain(): string[] {
-    return this.queued.splice(0);
-  }
-
-  value(): string {
-    return this.text;
-  }
-
-  wait(signal?: AbortSignal): Promise<void> {
-    if (this.queued.length > 0) return Promise.resolve();
-    if (signal?.aborted) return Promise.reject(new DOMException("text wait aborted", "AbortError"));
-    return new Promise<void>((resolveWait, rejectWait) => {
-      const waiter: TextWaiter = { resolve: resolveWait, reject: rejectWait, ...(signal ? { signal } : {}) };
-      if (signal) {
-        waiter.onAbort = () => {
-          this.waiters.delete(waiter);
-          rejectWait(new DOMException("text wait aborted", "AbortError"));
-        };
-        signal.addEventListener("abort", waiter.onAbort, { once: true });
-      }
-      this.waiters.add(waiter);
-    });
-  }
-}
-
 interface ChatGptTurnRuntimeBase {
   browser: Promise<string>;
   /** Physical helper/Playwright settlement, including the launcher end/release acknowledgement. */
@@ -176,109 +74,6 @@ export type ChatGptTurnRuntime =
     externalProgress: ChatGptExternalTurnProgress;
   })
   | (ChatGptTurnRuntimeBase & { mode: "read-only" });
-
-function executionKey(parsed: CodexParsedRequest, payload: unknown): string {
-  return createHash("sha256").update(JSON.stringify({
-    modelId: parsed.modelId,
-    reasoning: parsed.options.reasoning,
-    payload,
-  })).digest("hex");
-}
-
-function compactionInputRevision(parsed: CodexParsedRequest): unknown[] {
-  const body = parsed._rawBody;
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    throw new Error("ChatGPT web compaction requires the complete native Codex request body");
-  }
-  const input = (body as { input?: unknown }).input;
-  if (!Array.isArray(input)) {
-    throw new Error("ChatGPT web compaction requires the complete native Codex input history");
-  }
-  return input;
-}
-
-export function chatGptTurnExecutionKey(parsed: CodexParsedRequest): string {
-  const identity = extractChatGptTurnIdentity(parsed);
-  if (!identity.turnId) throw new Error("ChatGPT web requires native Codex turn_id metadata for browser-session replay");
-  return executionKey(parsed, {
-    threadId: identity.threadId,
-    turnId: identity.turnId,
-    purpose: parsed._compactionRequest ? "compaction" : "response",
-    revision: parsed._compactionRequest
-      ? compactionInputRevision(parsed)
-      : extractChatGptTurnUserRevision(parsed),
-    ...(!parsed._compactionRequest ? { instructionId: chatGptTurnUserRevisionHistory(parsed).at(-1)?.itemId } : {}),
-  });
-}
-
-export interface ChatGptInstructionLineage {
-  current: string;
-  predecessors: ReadonlySet<string>;
-}
-
-export function chatGptInstructionLineage(parsed: CodexParsedRequest): ChatGptInstructionLineage {
-  const revisions = chatGptTurnUserRevisionHistory(parsed).map(revision => createHash("sha256")
-    .update(JSON.stringify([revision.itemId ?? null, revision.content])).digest("hex"));
-  const current = revisions.pop();
-  if (!current) throw new Error("ChatGPT web requires a canonical user instruction");
-  return { current, predecessors: new Set(revisions) };
-}
-
-/** Exact canonical Responses request identity inside one long-lived browser execution. */
-export function chatGptTurnRoundKey(parsed: CodexParsedRequest): string {
-  const identity = extractChatGptTurnIdentity(parsed);
-  if (!identity.turnId) throw new Error("ChatGPT web requires native Codex turn_id metadata for round replay");
-  const body = parsed._rawBody;
-  if (!body || typeof body !== "object" || Array.isArray(body)
-    || !Array.isArray((body as { input?: unknown }).input)) {
-    throw new Error("ChatGPT web requires the complete native Codex input for round replay");
-  }
-  return executionKey(parsed, {
-    threadId: identity.threadId,
-    turnId: identity.turnId,
-    purpose: parsed._compactionRequest ? "compaction" : "response",
-    input: (body as { input: unknown[] }).input,
-  });
-}
-
-/** Stable identity for limiting automatic retries of one native Codex turn. */
-export function chatGptTurnRetryKey(parsed: CodexParsedRequest): string {
-  const identity = extractChatGptTurnIdentity(parsed);
-  if (!identity.turnId) throw new Error("ChatGPT web requires native Codex turn_id metadata for browser-turn retry budgeting");
-  return createHash("sha256").update(JSON.stringify({
-    threadId: identity.threadId,
-    turnId: identity.turnId,
-    purpose: parsed._compactionRequest ? "compaction" : "response",
-  })).digest("hex");
-}
-
-/** One native Codex thread may own at most one live ChatGPT browser surface. */
-export function chatGptThreadOwnershipKey(parsed: CodexParsedRequest): string {
-  const identity = extractChatGptTurnIdentity(parsed);
-  const owner = identity.threadId
-    ? { kind: "thread", id: identity.threadId }
-    : identity.promptCacheKey
-      ? { kind: "prompt_cache", id: identity.promptCacheKey }
-      : identity.turnId
-        ? { kind: "turn", id: identity.turnId }
-        : undefined;
-  if (!owner) throw new Error("ChatGPT web requires native Codex turn identity metadata for browser ownership");
-  return createHash("sha256").update(JSON.stringify(owner)).digest("hex");
-}
-
-/** Locate the browser response that a native mid-turn compaction replaces. */
-export function chatGptCompactionSourceExecutionKey(parsed: CodexParsedRequest): string {
-  const identity = extractChatGptTurnIdentity(parsed);
-  if (!identity.turnId) throw new Error("ChatGPT web requires native Codex turn_id metadata for browser-session replay");
-  const source = extractChatGptCompactionSourceRevision(parsed);
-  return executionKey(parsed, {
-    threadId: identity.threadId,
-    turnId: source.turnId ?? identity.turnId,
-    purpose: "response",
-    revision: source.content,
-    instructionId: source.itemId,
-  });
-}
 
 export class ChatGptTurnSession {
   supersededError?: Error;

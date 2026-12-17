@@ -2964,21 +2964,33 @@ describe("ChatGPT outer-native harness v4", () => {
   test("revoking a turn rejects pending invocations and invalidates its binding", async () => {
     const socketPath = brokerTestEndpoint(`cgw-h3-revoke-${process.pid}-${Date.now()}`);
     const broker = TurnBroker.forSocket(socketPath);
-    const token = await broker.register(extractChatGptTurnEnvironment(parsed(environmentXml)), 10_000);
-    const claimed = await callTurnBroker<{ bindingId: string }>(socketPath, { method: "claim", token });
-    const invocation = callTurnBroker(socketPath, {
-      method: "invoke",
-      bindingId: claimed.bindingId,
-      wireName: "exec_command",
-      freeform: false,
-      arguments: { cmd: "sleep 30" },
-    }, 10_000);
-    await broker.nextToolBatch(token);
-    broker.revoke(token);
-    await expect(invocation).rejects.toThrow("revoked");
-    await expect(callTurnBroker(socketPath, { method: "resolve", bindingId: claimed.bindingId }))
-      .rejects.toThrow("has already finished");
-    await broker.close();
+    try {
+      const token = await broker.register(extractChatGptTurnEnvironment(parsed(environmentXml)), 10_000);
+      const claimed = await callTurnBroker<{ bindingId: string }>(socketPath, { method: "claim", token });
+      const invocation = callTurnBroker(socketPath, {
+        method: "invoke",
+        bindingId: claimed.bindingId,
+        wireName: "exec_command",
+        freeform: false,
+        arguments: { cmd: "sleep 30" },
+      }, 10_000).then(
+        result => ({ ok: true as const, result }),
+        error => ({ ok: false as const, error }),
+      );
+      await broker.nextToolBatch(token);
+      broker.revoke(token);
+      const outcome = await invocation;
+      expect(outcome.ok).toBe(false);
+      if (!outcome.ok) expect(outcome.error.message).toContain("revoked");
+      const binding = await callTurnBroker(socketPath, { method: "resolve", bindingId: claimed.bindingId }).then(
+        result => ({ ok: true as const, result }),
+        error => ({ ok: false as const, error }),
+      );
+      expect(binding.ok).toBe(false);
+      if (!binding.ok) expect(binding.error.message).toContain("has already finished");
+    } finally {
+      await broker.close();
+    }
   });
 
   test("recalculates usage from tool results added during the active browser turn", async () => {

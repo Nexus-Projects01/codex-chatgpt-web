@@ -84,6 +84,17 @@ Os testes específicos de links simbólicos do core e launcher agora verificam a
 - Windows / Bun 1.4.0: typecheck aprovado e suíte core completa com 1.209 aprovados, 130 ignorados e 0 falhas, 10.642 asserções em 92 arquivos (282,40 s). As oito falhas anteriores de lifecycle desapareceram após encerrar os mocks de liveness que deixavam duas vagas físicas ocupadas.
 - O launcher não foi modificado nesta fase. Permanece a ressalva do instalador PowerShell da fase 3. Não houve navegação autenticada real nem execução em macOS/Linux nativos.
 
+## Fase 5 — modularização da execução de turnos
+
+- `turn-feeds.ts` concentra os feeds de texto e eventos de raciocínio/comentários; `turn-identity.ts` concentra as chaves de execução, rodada, retentativa, propriedade e linhagem de instruções/compactação. `turn-execution.ts` mantém as exportações anteriores, sem alterar os corpos extraídos ou o protocolo do broker.
+- O teste de revogação registra a rejeição da promessa antes de revogar o turno, verifica separadamente o resultado da invocação e a invalidação do vínculo, e encerra o broker em `finally`. Isso elimina o travamento observado no teste isolado com Bun 1.4.0 no Windows; nenhuma semântica de revogação ou de encerramento do transporte foi alterada.
+
+### Validação da Fase 5
+
+- Windows / Bun 1.4.0: typecheck aprovado; suíte core completa com 1.212 aprovados, 130 ignorados e 0 falhas, 10.661 asserções em 93 arquivos (243,71 s). O teste de revogação passou cinco vezes consecutivas em isolamento, além da suíte completa.
+- Launcher: 443 aprovados, 6 ignorados e 1 falha em 450 testes. A falha continua restrita ao teste do instalador Windows, cujo script é bloqueado pela política de execução do PowerShell (`UnauthorizedAccess`). A política foi preservada.
+- A modularização foi limitada aos feeds e à identidade de turnos para manter a alteração revisável; execução autenticada ao vivo e validação nativa em macOS/Linux permanecem pendentes.
+
 ## Próximas fases
 
 | Fase | Escopo | Estado |
@@ -93,7 +104,7 @@ Os testes específicos de links simbólicos do core e launcher agora verificam a
 | 2 | Recuperação de sessões e deduplicação de ferramentas | Implementada experimentalmente; ativação manual e validação real pendente |
 | 3 | Streaming orientado a eventos e compatibilidade Windows | Implementada; core aprovado; instalador PowerShell e outras plataformas pendentes |
 | 4 | Agendamento e concorrência, mantendo cinco abas | Implementada; core aprovado |
-| 5 | Modularização de componentes extensos | Pendente |
+| 5 | Modularização de componentes extensos | Implementada no fluxo de turnos; core aprovado |
 | 6 | Checkpoints e compactação estruturada | Pendente |
 | 7 | Dashboard, recursos e PT-BR | Pendente |
 | 8 | Validação multiplataforma e release | Pendente |
