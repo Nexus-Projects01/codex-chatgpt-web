@@ -20,7 +20,7 @@ Base publicada e versão atual dos manifests: `6.2.2`. A próxima versão sugeri
 | Linux x64 | TAR.GZ | AppImage |
 | Linux arm64 | TAR.GZ | AppImage |
 
-O workflow Release pode ser executado manualmente, quando disponível no GitHub Actions, para validar a matriz sem publicar. O job de publicação depende de todos os builds e executa somente em push de uma tag `v*`. O workflow CI continua validando mudanças em pull requests. O empacotamento exige o sistema operacional e a arquitetura correspondentes. A execução remota ainda depende de acesso autenticado com escrita ao repositório: em 17/12/2026 a leitura pública listou CI e Release ativos, mas o teste de push sem alterações falhou por ausência de credenciais acessíveis no terminal. A branch de desenvolvimento ainda não está no remoto.
+O workflow Release pode ser executado manualmente, quando disponível no GitHub Actions, para validar a matriz sem publicar. O job de publicação depende de todos os builds e executa somente em push de uma tag `v*`. O workflow CI continua validando mudanças em pull requests. O empacotamento exige o sistema operacional e a arquitetura correspondentes. A primeira execução manual no fork ([50155255909](https://github.com/Nexus-Projects01/codex-chatgpt-web/actions/runs/50155255909)) aprovou Windows x64, Linux x64 e Linux arm64. O teste de cancelamento no macOS x64 falhou por perda do motivo original do AbortSignal durante a execução de osascript; o código foi corrigido e precisa de nova validação nativa. O macOS arm64 foi cancelado por indisponibilidade de runner hospedado. O job de publicação foi ignorado; a matriz permanece pendente.
 
 ## Critérios antes da publicação
 

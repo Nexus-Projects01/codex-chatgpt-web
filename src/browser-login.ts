@@ -113,7 +113,12 @@ app.isNil() ? (parentOf() === "${process.pid}" ? "missing" : "foreign")
   for (;;) {
     signal.throwIfAborted();
     const { stdout } = await execFileAsync("osascript", ["-l", "JavaScript", "-e", script],
-      { timeout: SYSTEM_LOGIN_STOP_TIMEOUT_MS, signal });
+      { timeout: SYSTEM_LOGIN_STOP_TIMEOUT_MS, signal }).catch(error => {
+      // child_process can wrap an abort in a generic AbortError.
+      signal.throwIfAborted();
+      throw error;
+    });
+    signal.throwIfAborted();
     result = stdout.trim();
     if (result !== "missing" || Date.now() >= deadline) break;
     await new Promise<void>((resolve, reject) => {
