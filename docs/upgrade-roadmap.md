@@ -122,6 +122,19 @@ Os testes específicos de links simbólicos do core e launcher agora verificam a
 - Launcher: typecheck e build do renderer aprovados; suíte completa com 449 aprovados, 6 ignorados e 0 falhas em 455 testes. O teste do instalador Windows passou após o usuário ajustar a política de execução do PowerShell para `RemoteSigned`.
 - Os testes verificam contadores agregados, amostragem de CPU, reinício do daemon, dados indisponíveis, isolamento do perfil DEV, coleta concorrente, integração de IPC e localização. O build informa um aviso de tamanho do bundle minificado; não há validação de navegador autenticado ao vivo, benchmark de carga do painel ou execução nativa em macOS/Linux nesta fase.
 
+## Fase 8 — validação multiplataforma e preparação do release
+
+- O workflow Release passa a aceitar execução manual para construir e validar os cinco destinos nativos sem publicar. A publicação permanece condicionada ao sucesso dos builds e ao evento de push de uma tag de versão. As permissões de escrita ficam restritas ao job de publicação.
+- A verificação executa testes e smoke antes da auditoria, mantendo a auditoria obrigatória para aprovar o release. Vite foi atualizado para 6.4.6 e as versões vulneráveis de semver foram corrigidas dentro de suas versões principais; a auditoria do launcher ainda reprova por dois avisos do tar 7.5.22. O app-builder-lib mais recente consultado (26.18.0) ainda declara `tar: ^7.5.7`, enquanto as correções exigem tar 8. A lista de exceções não foi ampliada.
+- O smoke do pacote Windows ganhou a opção `--windows-unpacked <diretório>` para testar a distribuição empacotada sem executar o instalador nem alterar o launcher instalado. O smoke NSIS padrão do CI permanece inalterado.
+- As notas propostas, a matriz de plataformas e os critérios de publicação estão em [release-candidate.md](release-candidate.md). A versão atual permanece 6.2.2; 6.3.0 é uma sugestão para o próximo release, ainda sem tag nova ou publicação.
+
+### Validação da Fase 8
+
+- Windows x64 / Bun 1.4.0: core completo com 1.224 aprovados, 130 ignorados e 0 falhas, 10.989 asserções em 95 arquivos (282,42 s). Launcher completo, após atualizar as dependências, com 449 aprovados, 6 ignorados e 0 falhas em 455 testes. Typechecks, build do renderer, instalação com lockfiles congelados, sincronização de versão, geração de notices e smoke do runtime relocável aprovados. A verificação inicial foi interrompida pela auditoria do launcher; os demais estágios foram verificados separadamente.
+- O pacote NSIS x64 foi gerado com o Bun baseline 1.4.0 validado por checksum; o smoke do aplicativo empacotado foi aprovado em diretório temporário (`PACKAGED_LAUNCHER_SMOKE_OK win32/x64`). O instalador real não foi executado, pois já existe uma instalação no computador. O YAML da matriz e a condição de publicação foram conferidos localmente.
+- A máquina não tem WSL instalado e não dispõe de executores macOS/Linux nativos locais. As quatro combinações macOS/Linux e o teste de instalação NSIS em ambiente descartável continuam pendentes no CI; também não houve sessão autenticada real. A auditoria do launcher continua bloqueando a publicação, sem desativar a verificação. O aviso de tamanho do bundle do renderer permanece.
+
 ## Próximas fases
 
 | Fase | Escopo | Estado |
@@ -134,6 +147,6 @@ Os testes específicos de links simbólicos do core e launcher agora verificam a
 | 5 | Modularização de componentes extensos | Implementada no fluxo de turnos; core aprovado |
 | 6 | Checkpoints e compactação estruturada | Implementada experimentalmente; core aprovado; validação real pendente |
 | 7 | Dashboard, recursos e PT-BR | Implementada; core e launcher aprovados no Windows |
-| 8 | Validação multiplataforma e release | Pendente |
+| 8 | Validação multiplataforma e release | Em validação; Windows aprovado com ressalvas; auditoria e demais destinos pendentes |
 
 Metas a validar com cargas representativas: crescimento aproximadamente linear do histórico persistido, redução de memória e CPU na operação real, ausência de reexecução automática de ferramentas cujo resultado é incerto e compatibilidade com os protocolos existentes. O benchmark de persistência isolado não comprova essas metas gerais.

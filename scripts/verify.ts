@@ -19,8 +19,6 @@ async function run(args: string[]): Promise<void> {
 
 try {
   await run(["run", "check-version"]);
-  await run(["run", "audit"]);
-  await run(["run", "launcher:audit"]);
   // Electron now downloads its executable on first use. Do this before timed tests.
   await run(["run", "launcher/node_modules/electron/install.js"]);
   await run(["run", "typecheck"]);
@@ -36,6 +34,9 @@ try {
     "--include-launcher",
   ]);
   await run(["run", "scripts/smoke-release.ts", runtimeBundle]);
+  // Keep the audit as a release gate while still collecting native test and smoke results.
+  await run(["run", "audit"]);
+  await run(["run", "launcher:audit"]);
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

@@ -10,6 +10,12 @@ const launcherManifest = JSON.parse(
   fs.readFileSync(path.join(launcherRoot, "package.json"), "utf8"),
 );
 const expectedVersion = launcherManifest.version;
+const smokeArgs = process.argv.slice(2);
+const unpackedWindows = smokeArgs[0] === "--windows-unpacked" && smokeArgs.length === 2
+  && process.platform === "win32" ? path.resolve(smokeArgs[1]) : null;
+if (smokeArgs.length && !unpackedWindows) {
+  throw new Error("Usage: smoke-package.cjs [--windows-unpacked <win-unpacked directory> (Windows only)]");
+}
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "codex-web-gpt-package-smoke-"));
 const markerPath = path.join(scratch, "ready.json");
 const coreHome = path.join(scratch, "core-home");
@@ -99,9 +105,14 @@ try {
     args = ["-a", executable, "--launcher-smoke-test"];
     env.APPIMAGE_EXTRACT_AND_RUN = "1";
   } else if (process.platform === "win32") {
-    const installer = artifact(/-win-x64\.exe$/, "Windows installer");
-    run(installer, ["/S", "/currentuser"], { timeout: 120_000 });
-    executable = path.join(windowsInstallLocation(), `${launcherManifest.build.productName}.exe`);
+    if (unpackedWindows) {
+      // Local validation can exercise the packaged application without replacing an existing installation.
+      executable = path.join(unpackedWindows, `${launcherManifest.build.productName}.exe`);
+    } else {
+      const installer = artifact(/-win-x64\.exe$/, "Windows installer");
+      run(installer, ["/S", "/currentuser"], { timeout: 120_000 });
+      executable = path.join(windowsInstallLocation(), `${launcherManifest.build.productName}.exe`);
+    }
     command = executable;
     args = ["--launcher-smoke-test"];
   } else {
@@ -141,7 +152,7 @@ try {
     || !/^[a-f0-9]{64}$/.test(installedManifest.bundleId)) {
     throw new Error(`Packaged launcher installed the wrong durable runtime: ${JSON.stringify(installedManifest)}`);
   }
-  process.stdout.write(`PACKAGED_LAUNCHER_SMOKE_OK ${process.platform}/${process.arch}\n`);
+  process.stdout.write(`PACKAGED_LAUNCHER_SMOKE_OK ${process.platform}/${process.arch}${unpackedWindows ? " (unpacked; installer not exercised)" : ""}\n`);
 } finally {
   try {
     if (macAppBundle) {
