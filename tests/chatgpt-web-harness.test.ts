@@ -538,6 +538,61 @@ describe("ChatGPT outer-native harness v4", () => {
     }
   });
 
+  test("the automatic adapter waits for physical browser capacity before claiming a journal or starting a browser", async () => {
+    const socketPath = brokerTestEndpoint("cgw-admission-" + process.pid + "-" + Date.now());
+    const journalPath = join(tempRoot, "admission-journal-" + Date.now() + ".sqlite");
+    const provider: CodexProviderConfig = {
+      adapter: "chatgpt-web",
+      baseUrl: "browser://chatgpt-admission-test-" + Date.now(),
+      chatgptWeb: { brokerSocketPath: socketPath, executionJournalStatePath: journalPath, ...toolCapabilities },
+    };
+    const request = rawWireRequest(environmentXml);
+    const worker = ChatGptBrowserWorker.forProvider(provider);
+    const originalRun = worker.run.bind(worker);
+    const releases: (() => void)[] = [];
+    let browserStarts = 0;
+    chatGptTurnSessions.clear();
+    const initial = Array.from({ length: 5 }, (_, index) =>
+      chatGptTurnSessions.getOrCreate("admission-fill-" + index, () => ({
+        mode: "read-only" as const,
+        browser: Promise.resolve("done"),
+        physicalSettlement: new Promise<void>(resolve => releases.push(resolve)),
+        trace: new ChatGptTraceFeed(), text: new ChatGptTextFeed(), cancel: () => {},
+      })));
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+      browserStarts++;
+      await turn.prepare();
+      turn.onTextDelta("admitted");
+      return "admitted";
+    };
+    const events: AdapterEvent[] = [];
+    let running: Promise<void> | undefined;
+    try {
+      await Promise.all(initial.map(session => session.browserOutcome));
+      running = createChatGptWebAdapter(provider).runTurn!(request, { headers: new Headers() }, event => events.push(event));
+      for (let i = 0; i < 100 && chatGptTurnSessions.pendingCount() === 0; i++) await Bun.sleep(10);
+      expect(chatGptTurnSessions.pendingCount()).toBe(1);
+      expect(browserStarts).toBe(0);
+      expect(events.some(event => event.type === "heartbeat")).toBeTrue();
+      const journal = new ChatGptExecutionJournal(journalPath);
+      try {
+        const executionKey = chatGptWebExecutionNamespace(provider) + ":" + chatGptTurnExecutionKey(request);
+        expect(journal.recover(executionKey, "unused", Date.now()).kind).toBe("missing");
+      } finally { journal.close(); }
+      releases[0]();
+      await running;
+      expect(browserStarts).toBe(1);
+      expect(chatGptTurnSessions.pendingCount()).toBe(0);
+      expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
+    } finally {
+      for (const release of releases) release();
+      chatGptTurnSessions.clear();
+      await running?.catch(() => {});
+      (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+      await TurnBroker.forSocket(socketPath).close();
+    }
+  });
+
   test("closing a browser trace terminates the active adapter turn and blocks tab resurrection", async () => {
     const socketPath = brokerTestEndpoint(`cgw-close-trace-${process.pid}-${Date.now()}`);
     const provider: CodexProviderConfig = {
@@ -4837,21 +4892,39 @@ describe("adapter liveness covers every path through a turn", () => {
     };
     const worker = ChatGptBrowserWorker.forProvider(provider);
     const originalRun = worker.run.bind(worker);
-    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = () => new Promise<string>(() => {});
+    const occupiedBefore = chatGptTurnSessions.occupiedCount();
+    let releaseBrowser!: (answer: string) => void;
+    const browser = new Promise<string>(resolve => { releaseBrowser = resolve; });
+    const requests: CodexParsedRequest[] = [];
+    const observers: Promise<void>[] = [];
+    let stop: (() => void) | undefined;
+    worker.run = () => browser;
     try {
-      const run = async (
+      const run = (
         request: CodexParsedRequest,
         emit: (event: AdapterEvent) => void,
         signal: AbortSignal,
       ) => {
-        await createChatGptWebAdapter(provider).runTurn!(request, { headers: new Headers(), abortSignal: signal }, emit);
+        requests.push(request);
+        const observer = createChatGptWebAdapter(provider).runTurn!(request, { headers: new Headers(), abortSignal: signal }, emit);
+        observers.push(observer);
+        return observer;
       };
-      const { heartbeats, stop } = await drive(provider, run);
+      const driven = await drive(provider, run);
+      stop = driven.stop;
       await Bun.sleep(observeMs);
-      stop();
-      return heartbeats;
+      return driven.heartbeats;
     } finally {
-      (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+      stop?.();
+      // Disconnecting the observer does not release the physical browser surface.
+      // Settle the simulated worker and wait for every observer and session before restoring it.
+      releaseBrowser("test cleanup");
+      await Promise.allSettled(observers);
+      for (const request of requests) {
+        await chatGptTurnSessions.retireAndWait(`${chatGptWebExecutionNamespace(provider)}:${chatGptTurnExecutionKey(request)}`);
+      }
+      worker.run = originalRun;
+      expect(chatGptTurnSessions.occupiedCount()).toBe(occupiedBefore);
     }
   }
 

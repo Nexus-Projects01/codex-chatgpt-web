@@ -1386,10 +1386,12 @@ export function createChatGptWebAdapter(
             nativeTurnId,
             nativeIdentity.threadId,
             chatGptInstructionLineage(parsed),
+            !manualRequest && !parsed._compactionRequest,
           );
         } catch (error) {
           if (error instanceof ChatGptWebAdapterError && (
             error.code === "chatgpt_execution_recovery_required" || error.code === "chatgpt_execution_journal_unavailable"
+            || error.code === "chatgpt_browser_capacity"
           )) {
             emitRecoveryFailure(error);
             return;

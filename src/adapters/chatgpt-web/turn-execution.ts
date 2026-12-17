@@ -8,7 +8,7 @@ import {
   extractChatGptTurnIdentity,
   extractChatGptTurnUserRevision,
 } from "./environment";
-import { MAX_CHATGPT_BROWSER_TABS } from "./concurrency";
+import { ChatGptAdmissionQueue, MAX_CHATGPT_BROWSER_TABS, type ChatGptAdmissionTicket } from "./concurrency";
 import type { ChatGptExternalTurnProgress } from "./turn-progress";
 
 function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -526,15 +526,37 @@ export class ChatGptTurnSession {
 
 export class ChatGptTurnSessions {
   private readonly entries = new Map<string, ChatGptTurnSession>();
+  // Detached or logically completed sessions can still own a physical browser surface.
+  private readonly physicalOwners = new Set<ChatGptTurnSession>();
   private readonly conversationHeads = new Map<string, ChatGptTurnSession>();
   private readonly retirements = new Map<string, Promise<void>>();
   private readonly ownerRetirements = new Map<string, Promise<void>>();
   private readonly conversationRetirements = new Map<string, Promise<void>>();
+  private readonly admissions: ChatGptAdmissionQueue;
 
   constructor(
     private readonly ttlMs = 30 * 60_000,
     private readonly maxEntries = 256,
-  ) {}
+    admissionOptions: { maxPending?: number; timeoutMs?: number } = {},
+  ) {
+    this.admissions = new ChatGptAdmissionQueue(
+      () => this.wakeAdmissions(),
+      () => new ChatGptWebAdapterError(
+        "ChatGPT Web browser capacity is busy; try again when a browser turn finishes.",
+        { status: 503, errorType: "server_error", code: "chatgpt_browser_capacity", retryable: false },
+      ),
+      admissionOptions.maxPending,
+      admissionOptions.timeoutMs,
+    );
+  }
+
+  private wakeAdmissions(): void {
+    this.admissions.wake(this.occupiedCount() < MAX_CHATGPT_BROWSER_TABS, key => this.entries.has(key));
+  }
+
+  pendingCount(): number {
+    return this.admissions.size;
+  }
 
   getOrCreate(
     key: string,
@@ -545,6 +567,20 @@ export class ChatGptTurnSessions {
     nativeThreadId?: string,
     instruction?: string,
   ): ChatGptTurnSession {
+    return this.admit(key, start, traceId, ownerKey, nativeTurnId, nativeThreadId, instruction);
+  }
+
+  private admit(
+    key: string,
+    start: () => ChatGptTurnRuntime,
+    traceId?: string,
+    ownerKey?: string,
+    nativeTurnId?: string,
+    nativeThreadId?: string,
+    instruction?: string,
+    ticket?: ChatGptAdmissionTicket,
+  ): ChatGptTurnSession {
+    if (ticket?.error) throw ticket.error;
     this.prune();
     const existing = this.entries.get(key);
     if (existing) {
@@ -552,8 +588,8 @@ export class ChatGptTurnSessions {
       existing.touch();
       return existing;
     }
-    const active = [...this.entries.values()].filter(session => session.isActive()).length;
-    if (active >= MAX_CHATGPT_BROWSER_TABS) {
+    if (this.occupiedCount() >= MAX_CHATGPT_BROWSER_TABS
+      || (this.admissions.size > 0 && (!ticket || !this.admissions.isHead(ticket)))) {
       throw new Error(
         `ChatGPT Web supports at most ${MAX_CHATGPT_BROWSER_TABS} simultaneous browser turns; close or finish a browser tab before starting another`,
       );
@@ -561,8 +597,16 @@ export class ChatGptTurnSessions {
     if (this.entries.size >= this.maxEntries) throw new Error(`ChatGPT web session registry is full (${this.maxEntries} entries)`);
     const session = new ChatGptTurnSession(start(), traceId, ownerKey, nativeTurnId, nativeThreadId, instruction);
     this.entries.set(key, session);
+    this.physicalOwners.add(session);
+    const releasePhysical = () => {
+      this.physicalOwners.delete(session);
+      this.wakeAdmissions();
+    };
+    void session.browserOutcome.then(() => this.wakeAdmissions(), () => this.wakeAdmissions());
+    void session.physicalSettlement.then(releasePhysical, releasePhysical);
     const conversationKey = session.conversationKey();
     if (conversationKey) this.conversationHeads.set(conversationKey, session);
+    this.wakeAdmissions();
     return session;
   }
 
@@ -575,45 +619,69 @@ export class ChatGptTurnSessions {
     nativeTurnId?: string,
     nativeThreadId?: string,
     instruction?: ChatGptInstructionLineage,
+    queueForCapacity = false,
   ): Promise<ChatGptTurnSession> {
-    for (;;) {
-      if (signal?.aborted) throw new DOMException("ChatGPT web turn aborted", "AbortError");
-      const existing = this.entries.get(key);
-      if (existing) {
-        if (existing.supersededError) throw existing.supersededError;
-        existing.touch();
-        return existing;
-      }
-      const pending = this.retirements.get(key) ?? this.ownerRetirements.get(ownerKey);
-      if (pending) {
-        await awaitWithAbort(pending, signal);
-        continue;
-      }
-      const activeOwner = [...this.entries].find(([ownedKey, session]) => (
-        ownedKey !== key && session.ownerKey === ownerKey && !session.isPhysicallySettled()
-      ));
-      if (activeOwner) {
-        const [ownedKey, ownedSession] = activeOwner;
-        if (ownedSession.isActive() && instruction && ownedSession.instruction
-          && instruction.current !== ownedSession.instruction) {
-          if (!instruction.predecessors.has(ownedSession.instruction)) throw chatGptTurnSupersededError();
-          // Native steering can return the old tool result and a new instruction in one request.
-          // Waiting for the old browser here deadlocks before that result can be consumed. Retire
-          // its capability and rebuild from the complete canonical history, including that result.
-          // Keep the old entry terminal so a delayed replay cannot restart superseded work.
-          const reason = chatGptTurnSupersededError();
-          ownedSession.supersededError = reason;
-          this.forgetConversationHead(ownedSession);
-          await awaitWithAbort(this.beginRetirement(ownedKey, ownedSession, reason), signal);
+    let ticket: ChatGptAdmissionTicket | undefined;
+    const releaseTicket = () => {
+      if (ticket) this.admissions.release(ticket);
+      ticket = undefined;
+    };
+    try {
+      for (;;) {
+        if (ticket?.error) throw ticket.error;
+        if (signal?.aborted) throw new DOMException("ChatGPT web turn aborted", "AbortError");
+        const existing = this.entries.get(key);
+        if (existing) {
+          if (existing.supersededError) throw existing.supersededError;
+          existing.touch();
+          return existing;
+        }
+        const pending = this.retirements.get(key) ?? this.ownerRetirements.get(ownerKey);
+        if (pending) {
+          releaseTicket();
+          await awaitWithAbort(pending, signal);
           continue;
         }
-        // A completed response may still be releasing its browser surface. Sequential work
-        // waits for that cleanup; preemption requires a proven newer canonical instruction.
-        await awaitWithAbort(ownedSession.physicalSettlement, signal);
-        continue;
+        const activeOwner = [...this.entries].find(([ownedKey, session]) => (
+          ownedKey !== key && session.ownerKey === ownerKey && !session.isPhysicallySettled()
+        ));
+        if (activeOwner) {
+          releaseTicket();
+          const [ownedKey, ownedSession] = activeOwner;
+          if (ownedSession.isActive() && instruction && ownedSession.instruction
+            && instruction.current !== ownedSession.instruction) {
+            if (!instruction.predecessors.has(ownedSession.instruction)) throw chatGptTurnSupersededError();
+            // Native steering can return the old tool result and a new instruction in one request.
+            // Waiting for the old browser here deadlocks before that result can be consumed. Retire
+            // its capability and rebuild from the complete canonical history, including that result.
+            // Keep the old entry terminal so a delayed replay cannot restart superseded work.
+            const reason = chatGptTurnSupersededError();
+            ownedSession.supersededError = reason;
+            this.forgetConversationHead(ownedSession);
+            await awaitWithAbort(this.beginRetirement(ownedKey, ownedSession, reason), signal);
+            continue;
+          }
+          // A completed response may still be releasing its browser surface. Sequential work
+          // waits for that cleanup; preemption requires a proven newer canonical instruction.
+          await awaitWithAbort(ownedSession.physicalSettlement, signal);
+          continue;
+        }
+        if (signal?.aborted) throw new DOMException("ChatGPT web turn aborted", "AbortError");
+        const available = this.occupiedCount() < MAX_CHATGPT_BROWSER_TABS;
+        if (!queueForCapacity || (available && (
+          ticket ? this.admissions.isHead(ticket) : this.admissions.size === 0
+        ))) {
+          return this.admit(key, start, traceId, ownerKey, nativeTurnId, nativeThreadId, instruction?.current, ticket);
+        }
+        // A non-head ticket can have been woken for an exact replay that was retired
+        // before this caller resumed. In that case join the queue again.
+        releaseTicket();
+        ticket = this.admissions.enqueue({ key, ownerKey, traceId, nativeTurnId, nativeThreadId }, signal);
+        this.wakeAdmissions();
+        await ticket.ready;
       }
-      if (signal?.aborted) throw new DOMException("ChatGPT web turn aborted", "AbortError");
-      return this.getOrCreate(key, start, traceId, ownerKey, nativeTurnId, nativeThreadId, instruction?.current);
+    } finally {
+      releaseTicket();
     }
   }
 
@@ -693,6 +761,7 @@ export class ChatGptTurnSessions {
       }
     }
     if (preserved) this.entries.set(preserved.executionKey, preserved.session);
+    this.wakeAdmissions();
     const release = matches.findLast(([, session]) => (
       session.runtime.releaseRetainedConversation !== undefined
     ))?.[1].runtime.releaseRetainedConversation;
@@ -724,7 +793,9 @@ export class ChatGptTurnSessions {
 
     this.entries.delete(key);
     this.forgetConversationHead(session);
-    await awaitWithAbort(this.beginRetirement(key, session), signal);
+    const retirement = this.beginRetirement(key, session);
+    this.wakeAdmissions();
+    await awaitWithAbort(retirement, signal);
     return true;
   }
 
@@ -733,6 +804,7 @@ export class ChatGptTurnSessions {
     this.entries.delete(key);
     this.forgetConversationHead(session);
     this.beginRetirement(key, session);
+    this.wakeAdmissions();
     return true;
   }
 
@@ -754,11 +826,18 @@ export class ChatGptTurnSessions {
       this.forgetConversationHead(session);
       this.beginRetirement(key, session);
     }
-    return matches.length;
+    const pending = this.admissions.cancelWhere(identity =>
+      identity.key !== keepKey && identity.ownerKey === ownerKey
+        && identity.nativeTurnId !== undefined && abortedTurnIds.has(identity.nativeTurnId),
+      chatGptTurnSupersededError(),
+    );
+    this.wakeAdmissions();
+    return matches.length + pending;
   }
 
   clear(): number {
-    const cancelled = this.entries.size;
+    const pending = this.admissions.cancelWhere(() => true, chatGptBrowserTabClosedError());
+    const cancelled = this.entries.size + pending;
     for (const [key, session] of this.entries) this.beginRetirement(key, session);
     this.entries.clear();
     this.conversationHeads.clear();
@@ -776,7 +855,9 @@ export class ChatGptTurnSessions {
     const sessions = [...this.entries.values()]
       .filter(session => session.traceId === traceId && session.isActive());
     for (const session of sessions) session.cancel(reason);
-    return { cancelled: sessions.length, settlement: Promise.all(sessions.map(session => session.physicalSettlement)).then(() => undefined) };
+    const pending = this.admissions.cancelWhere(identity => identity.traceId === traceId, reason);
+    this.wakeAdmissions();
+    return { cancelled: sessions.length + pending, settlement: Promise.all(sessions.map(session => session.physicalSettlement)).then(() => undefined) };
   }
 
   /**
@@ -804,7 +885,10 @@ export class ChatGptTurnSessions {
     const settlement = Promise.all(
       matches.map(([key, session]) => this.beginRetirement(key, session, reason)),
     ).then(() => undefined);
-    return { cancelled: matches.length, settlement };
+    const pending = this.admissions.cancelWhere(identity => identity.nativeThreadId === threadId
+      && identity.nativeTurnId === turnId, reason);
+    this.wakeAdmissions();
+    return { cancelled: matches.length + pending, settlement };
   }
 
   cancelledError(traceId: string): Error | undefined {
@@ -818,6 +902,18 @@ export class ChatGptTurnSessions {
     return undefined;
   }
 
+  /** Capacity includes browser teardown after logical completion, eviction or targeted cancellation. */
+  occupiedCount(): number {
+    const owners = new Set<ChatGptTurnSession>();
+    for (const session of this.physicalOwners) {
+      if (!session.isPhysicallySettled()) owners.add(session);
+    }
+    for (const session of this.entries.values()) {
+      if (session.isActive()) owners.add(session);
+    }
+    return owners.size;
+  }
+
   activeCount(): number {
     this.prune();
     let active = 0;
@@ -828,7 +924,7 @@ export class ChatGptTurnSessions {
   private prune(): void {
     const cutoff = Date.now() - this.ttlMs;
     for (const [key, session] of this.entries) {
-      if (session.isActive() || session.lastUsedAt() >= cutoff) continue;
+      if (session.isActive() || !session.isPhysicallySettled() || session.lastUsedAt() >= cutoff) continue;
       session.cancel();
       this.entries.delete(key);
       this.forgetConversationHead(session);

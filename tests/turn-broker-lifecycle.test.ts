@@ -220,6 +220,200 @@ test("five active turns coexist and a sixth fails closed", () => {
   expect(cancelled).toBe(5);
 });
 
+test("physical browser ownership survives logical completion and detached cancellation", async () => {
+  const sessions = new ChatGptTurnSessions(0);
+  const release: (() => void)[] = [];
+  let starts = 0;
+  const runtime = () => {
+    starts++;
+    return {
+      mode: "read-only" as const,
+      browser: Promise.resolve("completed"),
+      physicalSettlement: new Promise<void>(resolve => release.push(resolve)),
+      trace: new ChatGptTraceFeed(),
+      text: new ChatGptTextFeed(),
+      cancel: () => {},
+    };
+  };
+  const first = Array.from({ length: 5 }, (_, index) =>
+    sessions.getOrCreate(`physical-${index}`, runtime, `trace-${index}`, `owner-${index}`, `turn-${index}`, `thread-${index}`));
+  try {
+    await Promise.all(first.map(session => session.browserOutcome));
+    expect(sessions.activeCount()).toBe(0);
+    expect(sessions.occupiedCount()).toBe(5);
+    expect(() => sessions.getOrCreate("sixth", runtime)).toThrow("at most 5 simultaneous browser turns");
+    const cancelled = sessions.cancelNativeTurn("thread-0", "turn-0", new Error("cancelled"));
+    expect(cancelled.cancelled).toBe(1);
+    expect(sessions.find("physical-0")).toBeUndefined();
+    expect(sessions.occupiedCount()).toBe(5);
+    expect(() => sessions.getOrCreate("sixth", runtime)).toThrow("at most 5 simultaneous browser turns");
+    expect(starts).toBe(5);
+    release[0]();
+    await cancelled.settlement;
+    expect(sessions.occupiedCount()).toBe(4);
+    sessions.getOrCreate("sixth", runtime);
+    expect(starts).toBe(6);
+    expect(sessions.occupiedCount()).toBe(5);
+  } finally {
+    sessions.clear();
+    for (const settle of release) settle();
+    await Promise.all(first.map(session => session.physicalSettlement));
+  }
+});
+
+function admissionFixture(options: { maxPending?: number; timeoutMs?: number } = {}) {
+  const sessions = new ChatGptTurnSessions(undefined, undefined, options);
+  const starts: string[] = [];
+  const finishers = new Map<string, () => void>();
+  const releases = new Map<string, () => void>();
+  const runtime = (key: string) => () => {
+    starts.push(key);
+    return {
+      mode: "read-only" as const,
+      browser: new Promise<string>(resolve => finishers.set(key, () => resolve(key))),
+      physicalSettlement: new Promise<void>(resolve => releases.set(key, resolve)),
+      trace: new ChatGptTraceFeed(),
+      text: new ChatGptTextFeed(),
+      cancel: () => finishers.get(key)?.(),
+    };
+  };
+  const initial = Array.from({ length: 5 }, (_, i) => sessions.getOrCreate(
+    "initial-" + i, runtime("initial-" + i), undefined, "initial-owner-" + i,
+  ));
+  const enqueue = (key: string, owner = key, signal?: AbortSignal, trace = key) =>
+    sessions.getOrCreateAfterOwnerRetirement(key, owner, runtime(key), trace, signal, key, "thread", undefined, true);
+  const release = async (index: number) => {
+    finishers.get("initial-" + index)!();
+    await initial[index].browserOutcome;
+    releases.get("initial-" + index)!();
+    await initial[index].physicalSettlement;
+  };
+  const cleanup = async () => {
+    sessions.clear();
+    for (const finish of finishers.values()) finish();
+    for (const settle of releases.values()) settle();
+    await Promise.all(initial.map(session => session.physicalSettlement));
+  };
+  return { sessions, initial, starts, runtime, enqueue, release, finishers, releases, cleanup };
+}
+
+test("automatic admission queues new turns FIFO and coalesces exact replay under saturation", async () => {
+  const f = admissionFixture();
+  try {
+    const sixth = f.enqueue("sixth");
+    const seventh = f.enqueue("seventh");
+    const duplicate = f.enqueue("sixth");
+    expect(f.sessions.pendingCount()).toBe(3);
+    expect(f.starts).toHaveLength(5);
+    expect(await f.enqueue("initial-2")).toBe(f.initial[2]);
+    f.finishers.get("initial-0")!();
+    await f.initial[0].browserOutcome;
+    expect(f.sessions.occupiedCount()).toBe(5);
+    expect(f.starts).toHaveLength(5);
+    await f.release(0);
+    const admitted = await sixth;
+    expect(await duplicate).toBe(admitted);
+    expect(f.starts.slice(5)).toEqual(["sixth"]);
+    expect(f.sessions.pendingCount()).toBe(1);
+    expect(f.sessions.occupiedCount()).toBe(5);
+    await f.release(1);
+    await seventh;
+    expect(f.starts.slice(5)).toEqual(["sixth", "seventh"]);
+    expect(f.sessions.occupiedCount()).toBe(5);
+    expect(f.sessions.pendingCount()).toBe(0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("automatic admission abort, explicit native and trace cancellation and clear never start queued turns", async () => {
+  const f = admissionFixture();
+  try {
+    const controller = new AbortController();
+    const aborted = f.enqueue("abort", "owner-abort", controller.signal).catch(error => error);
+    const native = f.enqueue("native").catch(error => error);
+    const trace = f.enqueue("trace", "owner-trace", undefined, "trace-target").catch(error => error);
+    const clear = f.enqueue("clear").catch(error => error);
+    expect(f.sessions.pendingCount()).toBe(4);
+    controller.abort();
+    expect(f.sessions.cancelNativeTurn("thread", "native", new Error("native cancelled")).cancelled).toBe(1);
+    expect(f.sessions.beginCancelTrace("trace-target", new Error("trace cancelled")).cancelled).toBe(1);
+    expect(f.sessions.pendingCount()).toBe(1);
+    f.sessions.clear();
+    expect((await aborted).name).toBe("AbortError");
+    expect((await native).message).toBe("native cancelled");
+    expect((await trace).message).toBe("trace cancelled");
+    expect((await clear).code).toBe("client_cancelled");
+    expect(f.sessions.pendingCount()).toBe(0);
+    await f.release(0);
+    expect(f.starts).toHaveLength(5);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("automatic admission bounds pending requests and returns a typed capacity error on timeout", async () => {
+  const f = admissionFixture({ maxPending: 2, timeoutMs: 40 });
+  try {
+    const first = f.enqueue("first").catch(error => error);
+    const second = f.enqueue("second").catch(error => error);
+    const third = await f.enqueue("overflow").catch(error => error);
+    expect(third).toMatchObject({ status: 503, code: "chatgpt_browser_capacity", retryable: false });
+    expect(f.sessions.pendingCount()).toBe(2);
+    for (const error of await Promise.all([first, second])) {
+      expect(error).toMatchObject({ status: 503, code: "chatgpt_browser_capacity", retryable: false });
+    }
+    expect(f.sessions.pendingCount()).toBe(0);
+    await f.release(0);
+    expect(f.starts).toHaveLength(5);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("automatic admission releases its queue position for same-owner retirement", async () => {
+  const f = admissionFixture();
+  try {
+    const first = f.enqueue("first", "shared");
+    const second = f.enqueue("second", "shared");
+    const independent = f.enqueue("independent");
+    await f.release(0);
+    const firstSession = await first;
+    await f.release(1);
+    await independent;
+    expect(f.starts.slice(5)).toEqual(["first", "independent"]);
+    expect(f.sessions.pendingCount()).toBe(0);
+    f.finishers.get("first")!();
+    await firstSession.browserOutcome;
+    f.releases.get("first")!();
+    await firstSession.physicalSettlement;
+    await second;
+    expect(f.starts.slice(5)).toEqual(["first", "independent", "second"]);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("explicit cancellation wins even after capacity has granted a queued ticket", async () => {
+  const f = admissionFixture();
+  try {
+    const pending = f.enqueue("pending").catch(error => error);
+    // Physical settlement schedules a wakeup. A cancellation before resumption
+    // must also revoke the granted ticket.
+    f.finishers.get("initial-0")!();
+    await f.initial[0].browserOutcome;
+    f.releases.get("initial-0")!();
+    await f.initial[0].physicalSettlement;
+    const cancelled = f.sessions.cancelNativeTurn("thread", "pending", new Error("revoked"));
+    expect(cancelled.cancelled).toBe(1);
+    expect((await pending).message).toBe("revoked");
+    expect(f.starts).toHaveLength(5);
+    expect(f.sessions.pendingCount()).toBe(0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test("settled replay sessions expire from their last use instead of their creation time", async () => {
   const sessions = new ChatGptTurnSessions(50);
   let starts = 0;

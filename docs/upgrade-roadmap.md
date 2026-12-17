@@ -72,6 +72,18 @@ Os testes específicos de links simbólicos do core e launcher agora verificam a
 - Testes focados: 105 aprovados, 2 ignorados no core; 60 aprovados, 2 ignorados no launcher. Os quatro testes de links simbólicos ignorados registram a indisponibilidade EPERM, enquanto as duas novas variantes de rollback com arquivo comum foram aprovadas.
 - Os testes SSE incluem pausa/retomada de leitura, cancelamento pendente, desconexão HTTP real e cinco fluxos HTTP simultâneos. O teste de backpressure direto comprova o comportamento do produtor, não um limite de buffer ponta a ponta: o observador do ciclo de vida HTTP do Windows ainda utiliza tee(). Não há benchmark de CPU/latência do novo produtor, execução em macOS/Linux nativos ou validação autenticada ao vivo.
 
+## Fase 4 — agendamento e concorrência
+
+- Cinco vagas por registro de sessões. Uma vaga continua ocupada durante o encerramento físico do navegador, mesmo após a resposta lógica, cancelamento ou remoção da entrada. A verificação de atividade usada por health, drain e shutdown contabiliza também o encerramento físico e as sessões externas do broker.
+- A fila em memória admite até 64 observadores pendentes e espera até 30 segundos por ingresso. Novas execuções automáticas são admitidas em ordem FIFO; replays da mesma chave podem reutilizar a sessão existente sem consumir outra vaga. A fila revalida a identidade e a propriedade da conversa ao despertar, e não cria runtime nem reserva uma entrada no journal antes da admissão.
+- Cancelamento do observador, da sessão, da identidade nativa ou do registro remove as entradas pendentes correspondentes; uma concessão ainda não consumida continua cancelável. Excesso ou expiração da fila produz `chatgpt_browser_capacity` (503, sem retry automático). O recibo de cancelamento conta observadores pendentes individualmente.
+- A espera por encerramento do proprietário anterior mantém sua lógica própria e não bloqueia a cabeça da fila. Os 30 segundos são por ingresso na fila, não um limite geral da requisição. A fila não é persistida nem coordena processos distintos, launcher ou broker externo; os demais limites existentes permanecem independentes. Zero Risk manual e compactação estruturada não entram na fila automática.
+- Os testes exercitam cinco encerramentos físicos pendentes, FIFO, reuso da mesma execução sob saturação, cancelamento após concessão, limite e timeout da fila, espera por proprietário e heartbeat durante admissão. Os mocks de liveness são encerrados explicitamente para não deixar vagas físicas órfãs entre testes.
+### Validação da Fase 4
+
+- Windows / Bun 1.4.0: typecheck aprovado e suíte core completa com 1.209 aprovados, 130 ignorados e 0 falhas, 10.642 asserções em 92 arquivos (282,40 s). As oito falhas anteriores de lifecycle desapareceram após encerrar os mocks de liveness que deixavam duas vagas físicas ocupadas.
+- O launcher não foi modificado nesta fase. Permanece a ressalva do instalador PowerShell da fase 3. Não houve navegação autenticada real nem execução em macOS/Linux nativos.
+
 ## Próximas fases
 
 | Fase | Escopo | Estado |
@@ -80,7 +92,7 @@ Os testes específicos de links simbólicos do core e launcher agora verificam a
 | 1 | SQLite, migração e retenção | Implementada; validação específica aprovada; suíte completa com ressalvas Windows |
 | 2 | Recuperação de sessões e deduplicação de ferramentas | Implementada experimentalmente; ativação manual e validação real pendente |
 | 3 | Streaming orientado a eventos e compatibilidade Windows | Implementada; core aprovado; instalador PowerShell e outras plataformas pendentes |
-| 4 | Agendamento e concorrência, mantendo cinco abas | Pendente |
+| 4 | Agendamento e concorrência, mantendo cinco abas | Implementada; core aprovado |
 | 5 | Modularização de componentes extensos | Pendente |
 | 6 | Checkpoints e compactação estruturada | Pendente |
 | 7 | Dashboard, recursos e PT-BR | Pendente |
