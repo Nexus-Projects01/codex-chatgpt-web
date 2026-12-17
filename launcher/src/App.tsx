@@ -12,6 +12,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { copyFor, localizeRuntimeMessage, type Copy } from "./i18n";
+import { MonitoringDashboard } from "./MonitoringDashboard";
 import { Icon, type IconName } from "./icons";
 import { LimitsSurface } from "./LimitsSurface";
 import { UpdateSettings } from "./UpdateSettings";
@@ -1617,6 +1618,7 @@ function ActivitySurface({
   };
   return (
     <ContentSurface subtitle={copy.activitySubtitle} title={copy.activityTitle}>
+      <MonitoringDashboard api={api} language={language} />
       {tasks.length > 0 ? (
         <section className="activity-tasks" aria-label={copy.activityTasks}>
           <div className="section-heading"><span>{copy.activityTasks}</span></div>

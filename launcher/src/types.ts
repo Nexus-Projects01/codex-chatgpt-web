@@ -137,7 +137,27 @@ export interface LauncherSnapshot {
   update: UpdateState;
 }
 
+export interface ProcessMetrics {
+  cpuPercent: number | null;
+  rssBytes: number | null;
+  uptimeSeconds: number | null;
+}
+
+export interface MonitoringSnapshot {
+  sampledAt: number;
+  launcher: ProcessMetrics;
+  daemon: (ProcessMetrics & {
+    accepting: boolean | null;
+    httpTurns: number | null;
+    browserTurns: number | null;
+    localOccupied: number | null;
+    localCapacity: number | null;
+    queued: number | null;
+  }) | null;
+}
+
 export interface LauncherApi {
+  getMonitoring(): Promise<MonitoringSnapshot>;
   snapshot(): Promise<LauncherSnapshot>;
   getLimits(): Promise<LimitsSnapshot>;
   setupLimits(): Promise<LimitsSnapshot>;

@@ -1164,6 +1164,7 @@ test("health proves that Codex received a successful augmented model catalog", a
   const endpoint = `http://127.0.0.1:${server.port}`;
   try {
     expect(await (await fetch(`${endpoint}/healthz`)).json()).toMatchObject({
+      monitoring: { local_occupied: 0, local_capacity: 5, queued: 0 },
       successful_model_catalog_requests: 0,
       last_successful_model_catalog_request_at: null,
     });

@@ -2825,3 +2825,12 @@ code {
   .activity-task-detail { flex-basis: calc(100% - 30px); }
   .activity-task > button { margin-left: 22px; }
 }
+
+.monitoring-dashboard { margin-bottom: 28px; }
+.monitoring-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; }
+.monitoring-card { border: 1px solid var(--color-border); border-radius: 10px; padding: 14px; min-width: 0; }
+.monitoring-card h3 { margin: 0 0 12px; font-size: 14px; }
+.monitoring-card dl { margin: 0; display: grid; gap: 8px; }
+.monitoring-card dl > div { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.monitoring-card dt, .monitoring-status { color: var(--color-text-secondary); font-size: 12px; }
+.monitoring-card dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }

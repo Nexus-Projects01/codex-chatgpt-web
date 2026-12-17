@@ -109,6 +109,19 @@ Os testes específicos de links simbólicos do core e launcher agora verificam a
 - Launcher: 443 aprovados, 6 ignorados, 1 falha em 450 testes. O teste do instalador Windows reproduziu o bloqueio ambiental preexistente do PowerShell (`UnauthorizedAccess`); a política não foi alterada.
 - A ativação continua experimental. Navegação autenticada real e execução nativa em macOS/Linux permanecem pendentes.
 
+## Fase 7 — dashboard de monitoramento, métricas e PT-BR
+
+- O painel de Atividade exibe CPU, memória residente e tempo de execução do processo principal do launcher e do daemon Responses. A CPU representa a utilização equivalente a um núcleo lógico e pode exceder 100%. A primeira amostra, contadores indisponíveis e reinícios não geram estimativas fictícias. Os processos do navegador e do túnel ficam fora das métricas.
+- O endpoint `GET /healthz` acrescenta contadores agregados de processo, ocupação das cinco vagas físicas locais (incluindo encerramentos) e fila de admissão local. O painel também apresenta turnos HTTP e de navegador ativos e o estado de admissão. Os contratos anteriores de health, drain e resume são preservados.
+- O launcher coleta as métricas a cada três segundos após a conclusão da amostra anterior, enquanto o painel está montado. A coleta é de leitura, valida a identidade do daemon supervisionado e não exporta logs, tokens ou conteúdo dos turnos. No perfil DEV, os dados do daemon permanecem indisponíveis.
+- A localização Português (Brasil) abrange as 320 chaves dos catálogos existentes do launcher, limites e diálogos nativos, além das novas mensagens do painel. O painel usa inglês como fallback para os demais idiomas. Mensagens desconhecidas do backend preservam o comportamento anterior.
+
+### Validação da Fase 7
+
+- Windows / Bun 1.4.0: typecheck aprovado; suíte core completa com 1.224 aprovados, 130 ignorados e 0 falhas, 10.989 asserções em 95 arquivos (258,60 s).
+- Launcher: typecheck e build do renderer aprovados; suíte completa com 449 aprovados, 6 ignorados e 0 falhas em 455 testes. O teste do instalador Windows passou após o usuário ajustar a política de execução do PowerShell para `RemoteSigned`.
+- Os testes verificam contadores agregados, amostragem de CPU, reinício do daemon, dados indisponíveis, isolamento do perfil DEV, coleta concorrente, integração de IPC e localização. O build informa um aviso de tamanho do bundle minificado; não há validação de navegador autenticado ao vivo, benchmark de carga do painel ou execução nativa em macOS/Linux nesta fase.
+
 ## Próximas fases
 
 | Fase | Escopo | Estado |
@@ -120,7 +133,7 @@ Os testes específicos de links simbólicos do core e launcher agora verificam a
 | 4 | Agendamento e concorrência, mantendo cinco abas | Implementada; core aprovado |
 | 5 | Modularização de componentes extensos | Implementada no fluxo de turnos; core aprovado |
 | 6 | Checkpoints e compactação estruturada | Implementada experimentalmente; core aprovado; validação real pendente |
-| 7 | Dashboard, recursos e PT-BR | Pendente |
+| 7 | Dashboard, recursos e PT-BR | Implementada; core e launcher aprovados no Windows |
 | 8 | Validação multiplataforma e release | Pendente |
 
 Metas a validar com cargas representativas: crescimento aproximadamente linear do histórico persistido, redução de memória e CPU na operação real, ausência de reexecução automática de ferramentas cujo resultado é incerto e compatibilidade com os protocolos existentes. O benchmark de persistência isolado não comprova essas metas gerais.

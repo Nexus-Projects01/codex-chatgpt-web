@@ -32,7 +32,7 @@ test("browser reset waits for runtime startup and dismisses the reminder after s
     const state = { sessionRefreshReminderAt: "stale" };
     const stateStore = { read: () => state, update: patch => Object.assign(state, patch) };
     const context = vm.createContext({
-      runtimeStartup, stateStore, logger: {},
+      runtimeStartup, stateStore, logger: {}, monitor: async () => null,
       SessionReminderView: class {}, mainWindow: {}, loadRenderer() {},
       ipcMain: { on() {} }, registerLoggedIpc: (_ipc, _logger, channel, handler) => handlers.set(channel, handler),
       browserHost: { resetEmbeddedBrowserData: async () => {
@@ -46,7 +46,7 @@ test("browser reset waits for runtime startup and dismisses the reminder after s
       send: (channel) => calls.push(channel),
     });
     vm.runInContext(electronMain.slice(electronMain.indexOf("function registerIpc("),
-      electronMain.indexOf("async function requestQuit(")) + "\nregisterIpc({ logger, stateStore });", context);
+      electronMain.indexOf("async function requestQuit(")) + "\nregisterIpc({ logger, stateStore, monitor });", context);
     const reset = handlers.get("launcher:browser-reset-data")();
     await Promise.resolve();
     assert.deepEqual(calls, [], "reset must wait for runtime startup");
@@ -84,6 +84,7 @@ test("Bigger Context waits for startup and route recovery without invalidating h
     const context = vm.createContext({
       runtimeStartup, finishRuntimeStartup: () => { startupSettled = true; finishRuntimeStartup(); },
       startupAuthenticationRefresh, logger, stateStore, IS_DEV_PROFILE: false,
+      monitor: async () => ({ sampledAt: 7, daemon: null }),
       SessionReminderView: class {}, mainWindow: {}, loadRenderer() {},
       ipcMain: { on() {} }, registerLoggedIpc: (_ipc, _logger, channel, handler) => handlers.set(channel, handler),
       send() {}, publishOperation() {}, startCatalogVerificationMonitor() {},
@@ -114,13 +115,14 @@ test("Bigger Context waits for startup and route recovery without invalidating h
       },
     });
     vm.runInContext(electronMain.slice(electronMain.indexOf("function syncBrowserPreferences("), electronMain.indexOf("async function requestQuit("))
-      + "\nregisterIpc({ logger, stateStore });", context);
+      + "\nregisterIpc({ logger, stateStore, monitor });", context);
     const start = electronMain.indexOf("} else void (async () => {");
     vm.runInContext(electronMain.slice(start + "} else ".length, electronMain.indexOf('  app.on("before-quit"', start)), context);
     const setting = handlers.get("launcher:bigger-context")({}, true);
     // Runtime startup proceeds even if the browser session check never completes.
     // Settings still wait for runtime readiness, and read-only UI stays usable.
     assert.equal((await handlers.get("launcher:limits")()).enabled, false);
+    assert.equal((await handlers.get("launcher:monitoring")()).sampledAt, 7);
     assert.deepEqual(calls, ["startup"]);
     completeRuntime();
     await setting;

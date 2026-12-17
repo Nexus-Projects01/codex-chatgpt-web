@@ -377,7 +377,7 @@ class RuntimeSupervisor {
     this.lastChildOutput = { daemon: null, tunnel: null };
   }
 
-  readConfig() {
+  readConfig({ notify = true } = {}) {
     if (!fs.existsSync(this.configPath)) return null;
     const config = validateConfig(
       readJson(this.configPath),
@@ -385,7 +385,7 @@ class RuntimeSupervisor {
       this.platform,
       this.launcherProfile,
     );
-    this.onConfigRead?.(config);
+    if (notify) this.onConfigRead?.(config);
     return config;
   }
 

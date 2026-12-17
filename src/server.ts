@@ -53,6 +53,8 @@ import { namespacedToolName, type AdapterEvent, type CodexParsedRequest } from "
 import type { CodexProviderConfig } from "./types";
 import type { ProviderAdapter } from "./adapters/base";
 import { VERSION } from "./version";
+import { runtimeMetrics } from "./runtime-metrics";
+import { MAX_CHATGPT_BROWSER_TABS } from "./adapters/chatgpt-web/concurrency";
 
 type HttpTrackedEndpoint = "models" | "responses" | "compact" | "search" | "unspecified" | NativeImageEndpoint;
 
@@ -1042,6 +1044,12 @@ export function startServer(
           model_catalog_requests: modelCatalogRequests,
           last_model_catalog_result: lastModelCatalogResult,
           ...activity(),
+          monitoring: {
+            ...runtimeMetrics(),
+            local_occupied: chatGptTurnSessions.occupiedCount(),
+            local_capacity: MAX_CHATGPT_BROWSER_TABS,
+            queued: chatGptTurnSessions.pendingCount(),
+          },
         });
       }
       if (req.method === "POST" && (url.pathname === "/admin/drain" || url.pathname === "/admin/resume")) {

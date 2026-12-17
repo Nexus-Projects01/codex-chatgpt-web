@@ -24,6 +24,7 @@ const { localeForEmbeddedBrowser } = require("./browser-locale.cjs");
 const { SessionReminderView } = require("./session-reminder-view.cjs");
 const { BrowserControlServer } = require("./control-server.cjs");
 const { LimitsController } = require("./limits-controller.cjs");
+const { createMonitor } = require("./monitoring.cjs");
 const { SOURCE_URL: LIMITS_SOURCE_URL } = require("./limits-store.cjs");
 const { releaseRetainedConversation } = require("./retained-turn-release.cjs");
 const { getAutostart, setAutostart } = require("./autostart.cjs");
@@ -252,6 +253,22 @@ const NATIVE_COPY = Object.freeze({
     startupCleanupFailed: "Startup cleanup failed",
     catalogFailure: "Codex reached the launcher, but loading its model catalog failed (HTTP {status}; {reason}). Check Activity for details and export a safe log if it persists.",
     catalogReady: "Codex model list loaded.",
+  }),
+  "pt-BR": Object.freeze({
+    openLauncher: "Abrir Codex Web GPT",
+    quit: "Sair",
+    exportDiagnostics: "Exportar diagnósticos com proteção de privacidade",
+    cancel: "Cancelar",
+    remove: "Remover",
+    removeTitle: "Remover Codex Web GPT",
+    removeMessage: "Remover os modelos ChatGPT Web do Codex e restaurar a rota de modelos anterior?",
+    removeDetail: "O perfil de login do ChatGPT no launcher será preservado. É necessário reiniciar o Codex uma vez.",
+    retry: "Tentar novamente",
+    startupTitle: "Não foi possível iniciar o Codex Web GPT",
+    startupDetail: "Tentar novamente inicia o launcher sem alterar as configurações salvas ou o perfil do ChatGPT.",
+    startupCleanupFailed: "Falha na limpeza de inicialização",
+    catalogFailure: "O Codex acessou o launcher, mas houve falha ao carregar o catálogo de modelos (HTTP {status}; {reason}). Consulte Atividade e exporte um log protegido se o problema persistir.",
+    catalogReady: "Lista de modelos do Codex carregada.",
   }),
   "zh-CN": Object.freeze({
     openLauncher: "打开 Codex Web GPT",
@@ -550,7 +567,7 @@ function syncBrowserPreferences(stateStore, config) {
   return state;
 }
 
-function registerIpc({ logger, stateStore }) {
+function registerIpc({ logger, stateStore, monitor }) {
   const dismissSessionReminder = () => {
     const state = stateStore.update({ sessionRefreshReminderAt: nextSessionRefreshReminderAt() });
     send("launcher:state-changed", state);
@@ -584,6 +601,7 @@ function registerIpc({ logger, stateStore }) {
     if (runtimeChannels.has(channel)) await runtimeStartup;
     return handler(...args);
   });
+  handle("launcher:monitoring", () => monitor());
   handle("launcher:limits", () => limitsController.snapshot());
   handle("launcher:limits-setup", async () => {
     if (runtimeHost.currentOperation()) throw new Error("Finish the current launcher operation before checking Limits.");
@@ -1288,7 +1306,7 @@ async function start() {
     publish: (state) => send("launcher:update-state", state),
     logger,
   });
-  registerIpc({ logger, stateStore });
+  registerIpc({ logger, stateStore, monitor: createMonitor({ supervisor: runtimeSupervisor, development: IS_DEV_PROFILE }) });
   const trayAvailable = createTray(logger, stateStore.read().language);
   if (startHidden && !trayAvailable) mainWindow.once("ready-to-show", () => showMainWindow());
   const launcherSmokeTest = process.argv.includes("--launcher-smoke-test");
