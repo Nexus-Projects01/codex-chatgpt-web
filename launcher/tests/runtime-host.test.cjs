@@ -1141,7 +1141,26 @@ test("failed terminal migration verifies the unchanged previous runtime instead 
   ]);
 });
 
-for (const setting of ["setFreshConversationPerTurn", "setTemporaryChats"]) test(`failed ${setting} restores every mutable setup file before restarting the previous runtime`, async () => {
+function fileSymlinkUnavailable() {
+  if (process.platform !== "win32") return undefined;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-symlink-probe-"));
+  try {
+    const target = path.join(root, "target");
+    fs.writeFileSync(target, "probe");
+    try { fs.symlinkSync(target, path.join(root, "alias"), "file"); }
+    catch (error) {
+      if (["EPERM", "EACCES", "ENOTSUP"].includes(error.code)) return error.code;
+      throw error;
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  return undefined;
+}
+
+const symlinkUnavailable = fileSymlinkUnavailable();
+for (const setting of ["setFreshConversationPerTurn", "setTemporaryChats"]) for (const useSymlink of [false, true])
+test(`failed ${setting} restores every mutable setup file (${useSymlink ? "symlink" : "regular file"}) before restarting the previous runtime`, {
+  skip: useSymlink && symlinkUnavailable ? `File symlink unavailable: ${symlinkUnavailable}` : false,
+}, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-web-gpt-setup-checkpoint-"));
   const coreHome = path.join(root, "core");
   const codexHome = path.join(root, "codex");
@@ -1177,8 +1196,9 @@ for (const setting of ["setFreshConversationPerTurn", "setTemporaryChats"]) test
   fs.writeFileSync(profilePath, "old profile\n", { mode: 0o600 });
   fs.mkdirSync(sharedDirectory, { mode: 0o750 });
   fs.writeFileSync(sharedConfigPath, "old codex config\n", { mode: 0o640 });
-  fs.symlinkSync(sharedConfigPath, codexConfigPath);
-  const linkTarget = fs.readlinkSync(codexConfigPath);
+  if (useSymlink) fs.symlinkSync(sharedConfigPath, codexConfigPath);
+  else fs.writeFileSync(codexConfigPath, "old codex config\n", { mode: 0o640 });
+  const linkTarget = useSymlink ? fs.readlinkSync(codexConfigPath) : undefined;
   const linkInode = fs.lstatSync(codexConfigPath).ino;
   const directoryMode = fs.statSync(sharedDirectory).mode & 0o777;
   const fileMode = fs.statSync(sharedConfigPath).mode & 0o777;
@@ -1232,9 +1252,11 @@ for (const setting of ["setFreshConversationPerTurn", "setTemporaryChats"]) test
     assert.equal(fs.readFileSync(keyPath, "utf8"), "old key\n");
     assert.equal(fs.readFileSync(profilePath, "utf8"), "old profile\n");
     assert.equal(fs.readFileSync(codexConfigPath, "utf8"), "old codex config\n");
-    assert.equal(fs.lstatSync(codexConfigPath).isSymbolicLink(), true);
-    assert.equal(fs.lstatSync(codexConfigPath).ino, linkInode);
-    assert.equal(fs.readlinkSync(codexConfigPath), linkTarget);
+    assert.equal(fs.lstatSync(codexConfigPath).isSymbolicLink(), useSymlink);
+    if (useSymlink) {
+      assert.equal(fs.lstatSync(codexConfigPath).ino, linkInode);
+      assert.equal(fs.readlinkSync(codexConfigPath), linkTarget);
+    }
     assert.equal(fs.statSync(sharedDirectory).mode & 0o777, directoryMode);
     assert.equal(fs.statSync(sharedConfigPath).mode & 0o777, fileMode);
     assert.equal(fs.readFileSync(codexModelsCachePath, "utf8"), "old codex models cache\n");

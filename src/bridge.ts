@@ -417,6 +417,9 @@ export function bridgeToResponsesSSE(
         while (!terminated && !closed && emittedFrames === emittedAtStart) {
           iteratorStarted = true;
           const next = await it.next();
+          // Cancellation or a stall may close the stream while next() is pending.
+          // A late terminal event must not persist a response or invoke callbacks.
+          if (closed) { stepping = false; return; }
           if (next.done) { upstreamDone = true; break; }
           const event = next.value;
           let terminalEvent = false;
@@ -680,6 +683,7 @@ export function bridgeToResponsesSSE(
           }
         }
       } catch (err) {
+        if (closed) { stepping = false; return; }
         if (!terminated) {
           flushHiddenRawReasoning();
           emit("response.failed", {
@@ -790,20 +794,6 @@ export function bridgeToResponsesSSE(
         }, heartbeatMs);
       };
 
-      const waitForCapacity = async () => {
-        while (!closed && (controller.desiredSize ?? 1) <= 0) {
-          await new Promise<void>(resolve => setTimeout(resolve, 5));
-        }
-      };
-
-      const pump = async () => {
-        while (!closed) {
-          await waitForCapacity();
-          if (closed) return;
-          await step();
-        }
-      };
-
   const cancelStream = () => {
     // Client (Codex) disconnected. Stop emitting and let the caller abort the upstream fetch so a
     // cancelled turn does not leak the upstream stream or keep draining tokens (RC2).
@@ -816,21 +806,32 @@ export function bridgeToResponsesSSE(
 
   if ((options?.streamPlatform ?? process.platform) === "win32") {
     // Returning a Promise from a ReadableStream pull() served by Bun on Windows hits Bun#32111's
-    // native teardown crash. Keep only Windows push-driven and retain HWM backpressure by polling
-    // desiredSize; Darwin/Linux use the native pull contract below.
+    // native teardown crash. Keep the Windows producer detached from pull(): the synchronous
+    // callback only signals new demand and a single asynchronous pump honors the high water mark.
+    // Darwin/Linux use the native asynchronous pull contract below.
+    let pumping = false;
+    const pump = async () => {
+      if (pumping || closed) return;
+      pumping = true;
+      try {
+        while (!closed && (controller.desiredSize ?? 0) > 0) await step();
+      } catch (error) {
+        if (closed) return;
+        closed = true;
+        if (beat) clearInterval(beat);
+        onCancel?.();
+        returnIterator();
+        try { controller.error(error); } catch { /* already closed */ }
+      } finally {
+        pumping = false;
+      }
+    };
     return new ReadableStream<Uint8Array>({
       start(streamController) {
         controller = streamController;
         startStream();
-        void pump().catch(error => {
-          if (closed) return;
-          closed = true;
-          if (beat) clearInterval(beat);
-          onCancel?.();
-          returnIterator();
-          try { controller.error(error); } catch { /* already closed */ }
-        });
       },
+      pull() { void pump(); },
       cancel: cancelStream,
     });
   }

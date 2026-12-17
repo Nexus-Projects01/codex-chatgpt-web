@@ -59,6 +59,19 @@ Retenção padrão de sete dias, 2.048 identidades de execução e 64 MiB de dad
 - Após as correções: typecheck aprovado; 36 testes aprovados entre journal e layout do runtime (12 do journal e 24 de layout), 276 asserções; 17 testes focados no harness, 268 asserções, nenhuma falha. Cobrem reinício de processo, desconexão, opções divergentes, falha de gravação terminal, resultados pendentes, retentativas e compactação.
 - O teste de integração DEV com o journal explicitamente ativado também passou (1 teste, 5 asserções), usando navegador simulado e broker real. Os testes de integração de navegador são simulados; não houve validação em uma sessão autenticada ao vivo, medição de desempenho do journal ou nova execução completa após as correções finais.
 
+## Fase 3 — streaming orientado a eventos e compatibilidade Windows
+
+O produtor SSE no Windows passa a responder à demanda do ReadableStream com uma única operação assíncrona desacoplada de pull(), eliminando a sondagem de capacidade a cada 5 ms. O callback pull() continua síncrono para preservar a compatibilidade com Bun no Windows. A leitura do adaptador pausa quando a capacidade do stream é atingida. A implementação assíncrona nativa de pull() para outros sistemas, o heartbeat, o protocolo SSE e o observador de ciclo de vida HTTP do Windows permanecem. O fechamento durante uma leitura do adaptador ignora o evento ou erro tardio, evitando persistência de uma resposta após cancelamento e chamadas duplicadas ao callback de cancelamento.
+
+Os testes específicos de links simbólicos do core e launcher agora verificam a capacidade efetiva do processo no diretório temporário. No Windows, apenas EPERM, EACCES e ENOTSUP permitem ignorar os testes que dependem dessa capacidade. As variantes do launcher com arquivo comum continuam sendo exercitadas. Nenhuma política do sistema foi alterada.
+
+### Validação da Fase 3
+
+- Bun 1.4.0 no Windows: typecheck aprovado; suíte core completa com 1.202 aprovados, 130 ignorados e nenhuma falha, 10.587 asserções em 92 arquivos.
+- Launcher: 443 aprovados, 6 ignorados, 1 falha de 450 testes. O PowerShell recusou carregar o script de teste do instalador com UnauthorizedAccess; o mesmo erro foi reproduzido fora do perfil temporário. A validação do instalador continua pendente; a política do sistema foi preservada.
+- Testes focados: 105 aprovados, 2 ignorados no core; 60 aprovados, 2 ignorados no launcher. Os quatro testes de links simbólicos ignorados registram a indisponibilidade EPERM, enquanto as duas novas variantes de rollback com arquivo comum foram aprovadas.
+- Os testes SSE incluem pausa/retomada de leitura, cancelamento pendente, desconexão HTTP real e cinco fluxos HTTP simultâneos. O teste de backpressure direto comprova o comportamento do produtor, não um limite de buffer ponta a ponta: o observador do ciclo de vida HTTP do Windows ainda utiliza tee(). Não há benchmark de CPU/latência do novo produtor, execução em macOS/Linux nativos ou validação autenticada ao vivo.
+
 ## Próximas fases
 
 | Fase | Escopo | Estado |
@@ -66,7 +79,7 @@ Retenção padrão de sete dias, 2.048 identidades de execução e 64 MiB de dad
 | 0 | Referência e benchmarks | Benchmark de persistência disponível |
 | 1 | SQLite, migração e retenção | Implementada; validação específica aprovada; suíte completa com ressalvas Windows |
 | 2 | Recuperação de sessões e deduplicação de ferramentas | Implementada experimentalmente; ativação manual e validação real pendente |
-| 3 | Streaming orientado a eventos e compatibilidade Windows | Pendente |
+| 3 | Streaming orientado a eventos e compatibilidade Windows | Implementada; core aprovado; instalador PowerShell e outras plataformas pendentes |
 | 4 | Agendamento e concorrência, mantendo cinco abas | Pendente |
 | 5 | Modularização de componentes extensos | Pendente |
 | 6 | Checkpoints e compactação estruturada | Pendente |

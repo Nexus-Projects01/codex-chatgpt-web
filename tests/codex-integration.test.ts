@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -32,6 +32,25 @@ import {
 
 const roots: string[] = [];
 
+// Keep the link tests active wherever the current process can create file symlinks.
+function fileSymlinkUnavailable(): string | undefined {
+  if (process.platform !== "win32") return;
+  const root = mkdtempSync(join(tmpdir(), "codex-symlink-probe-"));
+  try {
+    const target = join(root, "target");
+    writeFileSync(target, "probe");
+    try { symlinkSync(target, join(root, "alias"), "file"); }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EPERM" || code === "EACCES" || code === "ENOTSUP") return code;
+      throw error;
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+const symlinkUnavailable = fileSymlinkUnavailable();
+const symlinkSkipReason = symlinkUnavailable ? ` (file symlink unavailable: ${symlinkUnavailable})` : "";
+
 function nativeConfig(mode: "browser-only" | "full") {
   const config = defaultConfig(mode);
   config.subagentProtocol = "native";
@@ -62,7 +81,7 @@ afterEach(() => {
 });
 
 describe("reversible native Codex route integration", () => {
-  test("route install, update, switching and removal preserve a symlinked shared Codex config", () => {
+  test.skipIf(Boolean(symlinkUnavailable))("route install, update, switching and removal preserve a symlinked shared Codex config" + symlinkSkipReason, () => {
     const { root, codexHome } = fixture();
     const shared = join(root, "shared");
     mkdirSync(shared, { mode: 0o750 });
@@ -96,7 +115,7 @@ describe("reversible native Codex route integration", () => {
     expect(readFileSync(target, "utf8")).toBe(original);
   });
 
-  test("config compensation preserves the link and refuses redirected or invalid targets", () => {
+  test.skipIf(Boolean(symlinkUnavailable))("config compensation preserves the link and refuses redirected or invalid targets" + symlinkSkipReason, () => {
     const { root, codexHome } = fixture();
     const alias = join(codexHome, "config.toml");
     const target = join(root, "shared.toml");
