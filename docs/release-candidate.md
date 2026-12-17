@@ -20,11 +20,11 @@ Base publicada e versão atual dos manifests: `6.2.2`. A próxima versão sugeri
 | Linux x64 | TAR.GZ | AppImage |
 | Linux arm64 | TAR.GZ | AppImage |
 
-O workflow Release pode ser executado manualmente, quando disponível no GitHub Actions, para validar a matriz sem publicar. O job de publicação depende de todos os builds e executa somente em push de uma tag `v*`. O workflow CI continua validando mudanças em pull requests. O empacotamento exige o sistema operacional e a arquitetura correspondentes.
+O workflow Release pode ser executado manualmente, quando disponível no GitHub Actions, para validar a matriz sem publicar. O job de publicação depende de todos os builds e executa somente em push de uma tag `v*`. O workflow CI continua validando mudanças em pull requests. O empacotamento exige o sistema operacional e a arquitetura correspondentes. A execução remota ainda depende de acesso autenticado com escrita ao repositório: em 17/12/2026 a leitura pública listou CI e Release ativos, mas o teste de push sem alterações falhou por ausência de credenciais acessíveis no terminal. A branch de desenvolvimento ainda não está no remoto.
 
 ## Critérios antes da publicação
 
-- [ ] Resolver a auditoria pendente do `tar` usado pelo electron-builder sem forçar uma versão principal incompatível nem ampliar a lista de exceções.
+- [x] Resolver a auditoria do `tar`: versão 8.1.9 fixada no launcher, patch versionado de compatibilidade do node-gyp 12.4.0 e teste de integração com checksum aprovado no Windows. Todas as exceções de tar foram removidas; permanece somente a exceção preexistente de glob 7 no build.
 - [ ] Aprovar as suítes completas, runtime relocável, empacotamento e smoke nativo nos cinco destinos. Para Windows com launcher instalado, usar uma máquina descartável para validar o instalador NSIS; o smoke local opcional `--windows-unpacked` valida o aplicativo empacotado sem executar o instalador.
 - [ ] Verificar assinaturas dos pacotes macOS, compatibilidade ABI do AppImage Linux e runtime Windows baseline.
 - [ ] Testar em um perfil isolado uma sessão autenticada real e os modos existentes, incluindo journal e checkpoints quando explicitamente habilitados.
