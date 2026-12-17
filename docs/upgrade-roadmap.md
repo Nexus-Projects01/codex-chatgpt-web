@@ -1,0 +1,60 @@
+# Roadmap de upgrades
+
+Base de comparação: versão 6.2.2, commit `e32d398`. Desenvolvimento no clone isolado, sem instalação na produção.
+
+## Fase 0 — referência de desempenho
+
+O script `bun run scripts/benchmark-response-state.ts` executa três processos isolados com 1, 3 ou 5 cadeias intercaladas, cada uma com 40 turnos e entradas de 4.096 caracteres. Cada execução usa um diretório temporário vazio. O tempo inclui expansão e registro do histórico; o tamanho em disco é medido após o fechamento do armazenamento. Não há navegação, rede, ferramentas reais ou agentes neste benchmark.
+
+Resultados no Windows com Bun 1.4.0 em 17/12/2026 (uma execução de referência e uma execução após a otimização):
+
+| Cadeias | Disco JSON (bytes) | Disco SQLite (bytes) | Redução | p95 JSON / SQLite (ms) | CPU JSON / SQLite (ms) | Fechamento JSON / SQLite (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 3.425.044 | 262.144 | 92,3% | 0,58 / 2,21 | 15 / 63 | 17,34 / 6,82 |
+| 3 | 10.275.084 | 679.936 | 93,4% | 0,51 / 1,83 | 62 / 94 | 44,40 / 8,16 |
+| 5 | 17.125.124 | 1.110.016 | 93,5% | 0,31 / 2,23 | 125 / 249 | 66,02 / 6,09 |
+
+O tempo total foi 26/71, 70/118 e 102/208 ms, respectivamente (JSON/SQLite). O aumento de RSS amostrado durante os turnos foi 6,60/17,54, 18,10/23,91 e 24,01/27,75 MB. O banco evita a duplicação de prefixos em disco e torna a persistência incremental, com custo de CPU e latência maiores neste ensaio. A versão anterior adiava a gravação do snapshot; as medições não devem ser interpretadas como uma melhora geral de velocidade ou de memória do aplicativo.
+
+## Fase 1 — persistência incremental
+
+- Estado das respostas armazenado em `responses-state.sqlite`, no diretório retornado por `getConfigDir()`.
+- Cada item serializado tem um conteúdo identificado por SHA-256. Nós de histórico compartilham prefixos e os próprios conteúdos, inclusive anexos repetidos. As transações preservam ancestrais de ramificações ainda válidas.
+- O cache de continuação é gravado em cada turno elegível. WAL com `synchronous=NORMAL` preserva as transações confirmadas durante reinícios comuns do processo, embora não ofereça garantia de durabilidade da última transação após falha de energia.
+- A primeira abertura importa o snapshot JSON v1 compatível. O arquivo original permanece intacto. Um snapshot inválido não impede novas gravações; a importação pode ser tentada novamente após corrigir o arquivo.
+- `store:false`, `force`, estados terminais e a proveniência privada do prefixo continuam com o contrato existente. Um ID de continuação ausente continua causando o erro explícito do servidor, em vez de enviar um contexto parcial.
+- A otimização de escrita reutiliza o prefixo somente quando seu ID, cabeça, prazo e conteúdo continuam válidos; caso contrário, reconstrói o histórico completo.
+
+Configuração opcional por ambiente:
+
+| Variável | Padrão | Significado |
+| --- | ---: | --- |
+| `CODEX_CHATGPT_WEB_RESPONSE_TTL_MS` | 3.600.000 | Validade do ID de resposta em milissegundos |
+| `CODEX_CHATGPT_WEB_RESPONSE_MAX_COUNT` | 1.000 | Máximo de IDs retidos |
+| `CODEX_CHATGPT_WEB_RESPONSE_MAX_BYTES` | 67.108.864 | Orçamento lógico de conteúdos únicos em bytes |
+
+A retenção remove os IDs mais antigos, preserva os prefixos de históricos vivos e conserva o último histórico mesmo quando ele ultrapassa sozinho o orçamento. O limite de bytes não representa um limite físico do arquivo SQLite: índices, WAL, metadados e páginas livres reutilizáveis podem ocupar espaço adicional. A expiração é conferida na leitura e a remoção física de registros ocorre nas gravações ou ao abrir o banco. Não há migração reversa automática; manter o JSON legado não recupera os turnos criados depois da atualização em uma versão anterior.
+
+## Validação da Fase 1
+
+- Typecheck e testes específicos reexecutados após os dois últimos testes: 10 aprovados, 0 falhas, 42 asserções.
+- Integração focada anterior: 117 de 117 testes aprovados.
+- Suíte principal anterior aos dois últimos testes: 1.169 aprovados, 128 ignorados, 2 falhas em 91 arquivos. Ambas apresentaram EPERM ao criar links simbólicos em `tests/codex-integration.test.ts`.
+- Launcher: 441 aprovados, 4 ignorados, 3 falhas. Duas apresentaram EPERM ao criar links simbólicos em `launcher/tests/runtime-host.test.cjs`; a outra encontrou restrição da política de execução do PowerShell no teste do instalador Windows.
+- A equivalência com a versão-base para todas as falhas ambientais ainda não foi verificada de forma independente. Nenhuma dessas falhas foi uma asserção do armazenamento SQLite. A validação multiplataforma continua pendente.
+
+## Próximas fases
+
+| Fase | Escopo | Estado |
+| --- | --- | --- |
+| 0 | Referência e benchmarks | Benchmark de persistência disponível |
+| 1 | SQLite, migração e retenção | Implementada; validação específica aprovada; suíte completa com ressalvas Windows |
+| 2 | Recuperação de sessões e deduplicação de ferramentas | Pendente |
+| 3 | Streaming orientado a eventos e compatibilidade Windows | Pendente |
+| 4 | Agendamento e concorrência, mantendo cinco abas | Pendente |
+| 5 | Modularização de componentes extensos | Pendente |
+| 6 | Checkpoints e compactação estruturada | Pendente |
+| 7 | Dashboard, recursos e PT-BR | Pendente |
+| 8 | Validação multiplataforma e release | Pendente |
+
+Metas a validar com cargas representativas: crescimento aproximadamente linear do histórico persistido, redução de memória e CPU na operação real, ausência de reexecução automática de ferramentas cujo resultado é incerto e compatibilidade com os protocolos existentes. O benchmark de persistência isolado não comprova essas metas gerais.

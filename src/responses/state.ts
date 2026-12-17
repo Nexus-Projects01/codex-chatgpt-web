@@ -1,153 +1,52 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { atomicWriteFile, getConfigDir } from "../config";
+import { join } from "node:path";
+import { getConfigDir } from "../config";
+import { ResponseStateStore, type ResponseHistory, type ResponseRetention } from "./state-store";
 
-const MAX_STORED_RESPONSES = 1_000;
-const RESPONSE_TTL_MS = 60 * 60 * 1_000;
-const SNAPSHOT_DEBOUNCE_MS = 2_000;
-/** In-memory high-water byte cap across all entries. Forced store:false continuation chains
- * store the full expanded input each turn — ~quadratic bytes per chain —
- * so a count cap alone cannot bound memory. Oldest-first eviction applies past this mark. */
-const MAX_STORED_RESPONSE_BYTES = 64 * 1024 * 1024;
-/** Entries whose serialized size exceeds this are kept in memory but skipped on disk: inputs can
- * carry base64 `input_image` data URLs, and one screenshot-heavy thread must not balloon the file. */
-const SNAPSHOT_ENTRY_MAX_BYTES = 2 * 1024 * 1024;
-const SNAPSHOT_TOTAL_MAX_BYTES = 24 * 1024 * 1024;
+const replayedHistory = new WeakMap<object, { store: ResponseStateStore; history: ResponseHistory }>();
+let active: { home: string; store: ResponseStateStore } | undefined;
 
-interface StoredResponseState {
-  createdAt: number;
-  items: unknown[];
-  /** Approximate in-memory size, computed locally at insert time (never trusted from disk). */
-  sizeBytes?: number;
+function positiveInteger(name: string, fallback: number): number {
+  const value = Number(process.env[name]);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
-const states = new Map<string, StoredResponseState>();
-let storedResponseBytes = 0;
+function retention(): ResponseRetention {
+  return {
+    ttlMs: positiveInteger("CODEX_CHATGPT_WEB_RESPONSE_TTL_MS", 60 * 60 * 1000),
+    maxResponses: positiveInteger("CODEX_CHATGPT_WEB_RESPONSE_MAX_COUNT", 1000),
+    maxBytes: positiveInteger("CODEX_CHATGPT_WEB_RESPONSE_MAX_BYTES", 64 * 1024 * 1024),
+  };
+}
 
-/** The ONLY size computation: approximate entry weight from its items payload. */
-function measuredEntry(entry: Omit<StoredResponseState, "sizeBytes">): StoredResponseState {
-  let sizeBytes = 0;
+function store(): ResponseStateStore {
+  const home = getConfigDir();
+  if (active?.home === home) return active.store;
+  flushResponseState();
+  let instance: ResponseStateStore;
   try {
-    sizeBytes = JSON.stringify(entry.items).length;
+    instance = new ResponseStateStore(
+      join(home, "responses-state.sqlite"),
+      retention(),
+      join(home, "responses-state.json"),
+    );
   } catch {
-    /* unserializable items: weightless rather than fatal */
+    // Preserve best-effort continuation within this process if disk is unavailable.
+    // Missing history still triggers the server's existing explicit continuation error.
+    console.warn("[codex-chatgpt-web] response state unavailable on disk; using an in-memory continuation cache");
+    instance = new ResponseStateStore(":memory:", retention());
   }
-  return { ...entry, sizeBytes };
+  active = { home, store: instance };
+  return instance;
 }
 
-/** The ONLY insertion point: keeps the byte counter consistent on replacement. */
-function setEntry(id: string, entry: Omit<StoredResponseState, "sizeBytes">): void {
-  deleteEntry(id);
-  const measured = measuredEntry(entry);
-  storedResponseBytes += measured.sizeBytes ?? 0;
-  states.set(id, measured);
-}
-
-/** The ONLY deletion point: TTL, count, byte, and explicit deletes all route here. */
-function deleteEntry(id: string): void {
-  const existing = states.get(id);
-  if (!existing) return;
-  storedResponseBytes -= existing.sizeBytes ?? 0;
-  if (storedResponseBytes < 0) storedResponseBytes = 0;
-  states.delete(id);
-}
-// Expansion provenance must stay proxy-private: a WeakMap distinguishes replayed history from the
-// newly appended input suffix without adding an unknown field that native passthrough could send
-// upstream. Consumers use the prefix length to bind trusted history and rolling checkpoints to the
-// exact replayed portion of this request.
-const replayedInputPrefixLengths = new WeakMap<object, number>();
-let loaded = false;
-let persistTimer: ReturnType<typeof setTimeout> | null = null;
-let pendingPersistPath: string | null = null;
-
-function now(): number {
-  return Date.now();
-}
-
-function snapshotPath(): string {
-  return join(getConfigDir(), "responses-state.json");
-}
-
-/**
- * Best-effort disk snapshot so previous_response_id chains survive a proxy restart (the
- * dominant expansion-miss cause: an in-memory-only store dies with the process, and the next
- * chained turn then reaches the upstream as a naked delta). Load is lazy on first store access;
- * persistence is debounced + unref'd so the hot path never blocks and the process can exit.
- * Every disk failure is swallowed — the snapshot is a cache, not a source of truth.
- */
-function ensureLoaded(): void {
-  if (loaded) return;
-  loaded = true;
-  try {
-    const path = snapshotPath();
-    if (!existsSync(path)) return;
-    const raw = JSON.parse(readFileSync(path, "utf-8")) as { version?: unknown; states?: unknown };
-    if (raw.version !== 1 || !Array.isArray(raw.states)) return;
-    for (const entry of raw.states) {
-      if (!Array.isArray(entry) || entry.length !== 2) continue;
-      const [id, state] = entry as [unknown, unknown];
-      if (typeof id !== "string" || !state || typeof state !== "object") continue;
-      const rec = state as StoredResponseState;
-      if (typeof rec.createdAt !== "number" || !Array.isArray(rec.items)) continue;
-      // Recompute sizes locally while loading; persisted sizeBytes is never trusted.
-      setEntry(id, {
-        createdAt: rec.createdAt,
-        items: rec.items,
-      });
-    }
-    pruneResponses();
-  } catch {
-    /* missing/corrupt snapshot: start empty */
-  }
-}
-
-function persistNow(path: string): void {
-  if (persistTimer) {
-    clearTimeout(persistTimer);
-    persistTimer = null;
-  }
-  pendingPersistPath = null;
-  try {
-    const entries: [string, StoredResponseState][] = [];
-    let total = 0;
-    // Newest-first so the most recent chains survive both caps.
-    for (const entry of [...states].reverse()) {
-      // sizeBytes is in-memory accounting only; keep it out of the disk snapshot.
-      const [id, state] = entry;
-      const { sizeBytes: _sizeBytes, ...persistable } = state;
-      const persistEntry: [string, StoredResponseState] = [id, persistable];
-      const size = JSON.stringify(persistEntry).length;
-      if (size > SNAPSHOT_ENTRY_MAX_BYTES) continue;
-      if (total + size > SNAPSHOT_TOTAL_MAX_BYTES) break;
-      total += size;
-      entries.push(persistEntry);
-    }
-    entries.reverse();
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    // mkdirSync's mode only applies on creation — re-harden an existing config dir so the
-    // conversation-content snapshot never lands in a group/world-readable directory.
-    try { chmodSync(dirname(path), 0o700); } catch { /* best-effort (e.g. Windows) */ }
-    atomicWriteFile(path, JSON.stringify({ version: 1, states: entries }));
-  } catch {
-    /* best-effort: disk trouble must never affect request handling */
-  }
-}
-
-function schedulePersist(): void {
-  if (persistTimer) return;
-  // Resolve the target path now: tests may swap CODEX_CHATGPT_WEB_HOME before the
-  // debounce fires, and a late write must land in the home that owned the recorded state.
-  pendingPersistPath = snapshotPath();
-  const path = pendingPersistPath;
-  persistTimer = setTimeout(() => persistNow(path), SNAPSHOT_DEBOUNCE_MS);
-  (persistTimer as { unref?: () => void }).unref?.();
-}
-
-/** Flush any pending debounced snapshot write (graceful shutdown / deterministic tests). */
+/** Transactions commit on write. Closing releases SQLite handles and checkpoints the WAL. */
 export function flushResponseState(): void {
-  if (!persistTimer) return;
-  // Use the path captured when the write was scheduled; CODEX_CHATGPT_WEB_HOME may have moved.
-  persistNow(pendingPersistPath ?? snapshotPath());
+  const previous = active;
+  active = undefined;
+  if (previous) {
+    try { previous.store.close(); }
+    catch { console.warn("[codex-chatgpt-web] could not close response state"); }
+  }
 }
 
 function inputItems(input: unknown): unknown[] {
@@ -157,50 +56,31 @@ function inputItems(input: unknown): unknown[] {
   return [input];
 }
 
-function pruneResponses(at = now()): void {
-  for (const [id, state] of states) {
-    if (at - state.createdAt > RESPONSE_TTL_MS) deleteEntry(id);
-  }
-  while (states.size > MAX_STORED_RESPONSES) {
-    const oldest = states.keys().next().value;
-    if (!oldest) break;
-    deleteEntry(oldest);
-  }
-  // Byte high-water eviction, oldest-first (Map preserves insertion order).
-  while (storedResponseBytes > MAX_STORED_RESPONSE_BYTES && states.size > 1) {
-    const oldest = states.keys().next().value;
-    if (!oldest) break;
-    deleteEntry(oldest);
-  }
-}
-
 export function expandPreviousResponseInput(body: unknown): unknown {
   if (!body || typeof body !== "object" || Array.isArray(body)) return body;
   const request = body as Record<string, unknown>;
   const previousId = typeof request.previous_response_id === "string" ? request.previous_response_id : undefined;
   if (!previousId) return body;
-  ensureLoaded();
-  pruneResponses();
-  const previous = states.get(previousId);
-  if (!previous) return body;
-  const expanded = {
-    ...request,
-    input: [...previous.items, ...inputItems(request.input)],
-  };
-  replayedInputPrefixLengths.set(expanded, previous.items.length);
-  return expanded;
+  try {
+    const instance = store();
+    const previous = instance.readHistory(previousId);
+    if (!previous) return body;
+    const expanded = { ...request, input: [...previous.items, ...inputItems(request.input)] };
+    replayedHistory.set(expanded, { store: instance, history: previous });
+    return expanded;
+  } catch {
+    console.warn("[codex-chatgpt-web] could not read response continuation state");
+    return body;
+  }
 }
 
-/** Number of leading input items restored from previous_response_id state for this exact body. */
+/** Number of leading input items restored for this exact expanded request. */
 export function previousResponseReplayPrefixLength(body: unknown): number {
   if (!body || typeof body !== "object" || Array.isArray(body)) return 0;
-  return replayedInputPrefixLengths.get(body) ?? 0;
+  return replayedHistory.get(body)?.history.serialized.length ?? 0;
 }
 
-/**
- * Cache completed output and max_output_tokens partial output for previous_response_id replay.
- * Content-filtered incomplete and failed output are not authoritative replay history.
- */
+/** Cache completed and max-output-token partial responses, preserving the previous API. */
 export function rememberResponseState(
   requestBody: unknown,
   response: { id?: unknown; output?: unknown; status?: unknown; incomplete_details?: unknown },
@@ -208,11 +88,6 @@ export function rememberResponseState(
 ): void {
   if (!requestBody || typeof requestBody !== "object" || Array.isArray(requestBody)) return;
   const request = requestBody as Record<string, unknown>;
-  // `force` bypasses only the store:false skip: Codex sends `store:false` on every non-Azure
-  // HTTP request (and WS inherits it), yet its WS turns still chain with previous_response_id.
-  // The passthrough branch records with force so those chains can be expanded locally; the
-  // store stays in-memory with a 1h TTL, so this is a proxy-internal continuation cache, not
-  // real server-side response storage.
   if (request.store === false && !opts?.force) return;
   if (typeof response.id !== "string" || !Array.isArray(response.output)) return;
   if (response.status === "incomplete") {
@@ -220,11 +95,13 @@ export function rememberResponseState(
     if (!details || typeof details !== "object" || Array.isArray(details)
       || (details as { reason?: unknown }).reason !== "max_output_tokens") return;
   } else if (response.status !== undefined && response.status !== "completed") return;
-  ensureLoaded();
-  setEntry(response.id, {
-    createdAt: now(),
-    items: [...inputItems(request.input), ...response.output],
-  });
-  pruneResponses();
-  schedulePersist();
+
+  try {
+    const instance = store();
+    const previous = replayedHistory.get(requestBody);
+    instance.write(response.id, [...inputItems(request.input), ...response.output], Date.now(),
+      previous?.store === instance ? previous.history : undefined);
+  } catch {
+    console.warn("[codex-chatgpt-web] could not persist response continuation state");
+  }
 }
