@@ -240,6 +240,27 @@ test("launcher browser ownership is explicit in provider configuration", () => {
   });
 });
 
+test("durable execution journaling is opt-in and does not change Zero Risk", () => {
+  const root = join(tmpdir(), `cgw-journal-config-${process.pid}-${Date.now()}`);
+  roots.push(root);
+  process.env.CODEX_CHATGPT_WEB_HOME = root;
+  const previous = process.env.CODEX_CHATGPT_WEB_EXECUTION_JOURNAL;
+  try {
+    delete process.env.CODEX_CHATGPT_WEB_EXECUTION_JOURNAL;
+    expect(providerConfig(defaultConfig("full")).chatgptWeb?.executionJournalStatePath).toBeUndefined();
+    process.env.CODEX_CHATGPT_WEB_EXECUTION_JOURNAL = "1";
+    for (const mode of ["full", "browser-only"] as const) {
+      const config = defaultConfig(mode);
+      expect(providerConfig(config).chatgptWeb?.executionJournalStatePath).toBe(join(root, "runtime", "execution-journal.sqlite"));
+      expect(providerConfig({ ...config, browserInteractionMode: "manual" }).chatgptWeb?.executionJournalStatePath).toBeUndefined();
+    }
+    expect(existsSync(join(root, "runtime", "execution-journal.sqlite"))).toBe(false);
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_CHATGPT_WEB_EXECUTION_JOURNAL;
+    else process.env.CODEX_CHATGPT_WEB_EXECUTION_JOURNAL = previous;
+  }
+});
+
 test("Luna-only provider configuration exposes only the Luna backend", () => {
   const config = defaultConfig("browser-only");
   config.solAvailable = false;

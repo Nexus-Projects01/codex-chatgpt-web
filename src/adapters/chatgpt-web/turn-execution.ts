@@ -157,6 +157,8 @@ interface ChatGptTurnRuntimeBase {
   trace: ChatGptTraceFeed;
   text: ChatGptTextFeed;
   usageInput?: CodexParsedRequest;
+  /** Durable claim for the original physical execution, surviving in-memory compaction aliases. */
+  executionJournalId?: string;
   conversationKey?: string;
   releaseRetainedConversation?: () => Promise<void>;
   /** Idempotently retire the turn-bound MCP capability after browser and observer settlement. */
@@ -301,6 +303,7 @@ export class ChatGptTurnSession {
     completed: boolean;
     failure?: Error;
   }>();
+  private readonly durableRoundKeys = new Map<string, string>();
 
   constructor(
     readonly runtime: ChatGptTurnRuntime,
@@ -430,6 +433,14 @@ export class ChatGptTurnSession {
 
   roundEvents(key: string): AdapterEvent[] {
     return [...this.round(key).events];
+  }
+
+  /** The same native input cannot replay an active round with changed options. */
+  bindDurableRound(nativeKey: string, durableKey: string): boolean {
+    const existing = this.durableRoundKeys.get(nativeKey);
+    if (existing !== undefined) return existing === durableKey;
+    this.durableRoundKeys.set(nativeKey, durableKey);
+    return true;
   }
 
   roundReasoning(key: string): string[] {

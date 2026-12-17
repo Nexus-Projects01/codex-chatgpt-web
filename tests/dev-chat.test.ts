@@ -418,6 +418,9 @@ test("DEV driver uses shared browser methods and its own broker while an unrelat
       brokerSocketPath: config.brokerSocketPath,
       threadEnvironmentStatePath: join(stateRoot, "thread-environments.json"),
       lunaCheckpointStatePath: join(stateRoot, "luna-checkpoints.json"),
+      ...(provider.chatgptWeb?.executionJournalStatePath
+        ? { executionJournalStatePath: join(stateRoot, "execution-journal.sqlite") }
+        : {}),
     },
   });
   const worker = ChatGptBrowserWorker.forProvider(devProvider(providerConfig(config)));

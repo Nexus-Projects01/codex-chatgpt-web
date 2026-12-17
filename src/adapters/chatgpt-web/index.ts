@@ -31,6 +31,8 @@ import { TurnBroker, type BrokerToolRequest, type BrokerToolResult, type TurnBro
 import { ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptInstructionLineage, chatGptThreadOwnershipKey, chatGptTurnExecutionKey, chatGptTurnRetryKey, chatGptTurnRoundKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
 import { compileBiggerContextPrompt, estimateChatGptWebUsage } from "./usage";
 import { ChatGptThreadEnvironmentStore } from "./thread-environment";
+import { ChatGptExecutionJournal, type ExecutionRecovery } from "./execution-journal";
+import { latestCompactionSummary } from "./compaction-continuation";
 import {
   ChatGptLunaCheckpointStore,
   type CapturedChatGptLunaCheckpoint,
@@ -297,6 +299,33 @@ function emitReadOnlyContextWarning(
   emit({ type: "assistant_boundary" });
   emit({ type: "text_delta", text: warning, phase: "commentary" });
   emit({ type: "assistant_boundary" });
+}
+
+function durableRoundKey(parsed: CodexParsedRequest, roundKey: string): string {
+  return createHash("sha256").update(JSON.stringify({
+    roundKey, options: parsed.options, system: parsed.context.systemPrompt,
+    tools: parsed.context.tools, family: parsed._chatgptModelFamily,
+  })).digest("hex");
+}
+
+function durableCompactionHash(summary: string): string {
+  return createHash("sha256").update(summary).digest("hex");
+}
+
+function executionRecoveryError(recovery: ExecutionRecovery): ChatGptWebAdapterError {
+  return new ChatGptWebAdapterError(
+    recovery.kind === "terminal_unavailable"
+      ? "The completed ChatGPT execution does not have a retained response for this exact round."
+      : "A previous ChatGPT execution may have been interrupted. Check the browser and any dispatched tools before continuing.",
+    { status: 409, errorType: "invalid_request_error", code: "chatgpt_execution_recovery_required", retryable: false },
+  );
+}
+
+function executionJournalError(cause: unknown): ChatGptWebAdapterError {
+  return new ChatGptWebAdapterError(
+    "The durable ChatGPT execution journal is unavailable. Check local storage before continuing.",
+    { status: 503, errorType: "server_error", code: "chatgpt_execution_journal_unavailable", retryable: false, cause },
+  );
 }
 
 function replayEvents(events: AdapterEvent[], emit: (event: AdapterEvent) => void): void {
@@ -869,8 +898,31 @@ export function createChatGptWebAdapter(
           throw error;
         }
       };
+      let durableJournal: ChatGptExecutionJournal | undefined;
       const runChatGptWebTurn = async (): Promise<void> => {
         const manualRequest = isChatGptWebZeroRiskBackendModel(parsed.modelId);
+        const configuredJournalPath = !manualRequest ? provider.chatgptWeb?.executionJournalStatePath : undefined;
+        const canonicalCallIds = parsed.context.messages
+          .filter((message): message is CodexToolResultMessage => message.role === "toolResult")
+          .map(message => message.toolCallId);
+        const commitCompactionSource = (
+          source: ChatGptTurnSession | undefined, alias: string, summary: string, preserveFinal: boolean,
+        ): void => {
+          const id = source?.runtime.executionJournalId;
+          if (!configuredJournalPath || !id) return;
+          try {
+            const journal = new ChatGptExecutionJournal(resolve(expandUserPath(configuredJournalPath)));
+            try {
+              if (!journal.authorizeCompaction(id, alias, durableCompactionHash(summary), preserveFinal, canonicalCallIds)) {
+                throw executionRecoveryError({ kind: "interrupted", pendingCallIds: [] });
+              }
+            } finally { journal.close(); }
+          } catch (cause) {
+            throw cause instanceof ChatGptWebAdapterError ? cause : executionJournalError(cause);
+          }
+        };
+        let unstructuredCompactionSource: ChatGptTurnSession | undefined;
+        let unstructuredCompactionAlias: string | undefined;
         if (manualRequest !== manualInteraction) {
           emit({
             type: "error",
@@ -1065,7 +1117,9 @@ export function createChatGptWebAdapter(
                         : chatGptTurnSessions.retireAndWait(compactedSourceExecutionKey).then(() => {});
                       retainOwnershipUntil(settlement);
                       await withAbort(settlement, operationSignal);
-                      return await runFreshCompaction("configured_fresh_conversation");
+                      const summary = await runFreshCompaction("configured_fresh_conversation");
+                      commitCompactionSource(previous, compactedSourceExecutionKey, summary, previous?.settledOutcome()?.type === "final");
+                      return summary;
                     }
                     // The previous compaction may already have detached the retained head while
                     // its browser/helper is still unwinding. Do not inspect that old epoch or
@@ -1110,11 +1164,21 @@ export function createChatGptWebAdapter(
                       }
                       rawSummary = await runFreshCompaction("zero_risk_source_already_completed");
                     } else if (source.isActive() && source.runtime.mode === "tools") {
+                      const recordCanonicalResult = (callId: string): void => {
+                        const path = provider.chatgptWeb?.executionJournalStatePath;
+                        const id = source?.runtime.executionJournalId;
+                        if (!path || !id) return;
+                        try {
+                          const journal = new ChatGptExecutionJournal(resolve(expandUserPath(path)));
+                          try { journal.recordResult(id, callId); } finally { journal.close(); }
+                        } catch (cause) { throw executionJournalError(cause); }
+                      };
                       const settlement = await settleActiveCompactionSource(
                         parsed,
                         source,
                         structuredBroker!,
                         operationSignal,
+                        recordCanonicalResult,
                       );
                       preserveFinalResponse = !settlement.compactionInstructionDelivered;
                       // The previous response has physically settled. Its waiting time must not
@@ -1164,6 +1228,7 @@ export function createChatGptWebAdapter(
                         : chatGptTurnSessions.retireConversationAndWait(retainedKey),
                       operationSignal,
                     );
+                    commitCompactionSource(source, compactedSourceExecutionKey, summary, preserveFinalResponse);
                     return summary;
                   } catch (error) {
                     const retainedKey = source?.conversationKey();
@@ -1187,7 +1252,9 @@ export function createChatGptWebAdapter(
                     }
                     if (handoffError instanceof ChatGptWebAdapterError
                       && handoffError.code === "compaction_source_unavailable") {
-                      return await runFreshCompaction("source_disappeared_before_handoff");
+                      const summary = await runFreshCompaction("source_disappeared_before_handoff");
+                      commitCompactionSource(source, compactedSourceExecutionKey, summary, preserveFinalResponse);
+                      return summary;
                     }
                     throw handoffError;
                   } finally {
@@ -1235,6 +1302,9 @@ export function createChatGptWebAdapter(
           }
           const responseExecutionKey = `${executionNamespace}:${chatGptCompactionSourceExecutionKey(parsed)}`;
           const sourceConversationKey = chatGptConversationKey(parsed, executionNamespace);
+          unstructuredCompactionAlias = responseExecutionKey;
+          unstructuredCompactionSource = (sourceConversationKey && chatGptTurnSessions.findConversationHead(sourceConversationKey))
+            || chatGptTurnSessions.find(responseExecutionKey);
           if (sourceConversationKey && chatGptTurnSessions.findConversationHead(sourceConversationKey)) {
             await withAbort(chatGptTurnSessions.retireConversationAndWait(sourceConversationKey), incoming.abortSignal);
           } else {
@@ -1251,21 +1321,97 @@ export function createChatGptWebAdapter(
           chatGptTurnSessions.retireAbortedOwnerTurns(ownerKey, abortedTurnIds, executionKey);
         }
         const traceId = chatGptWebTraceId(provider, parsed);
-        const session = await chatGptTurnSessions.getOrCreateAfterOwnerRetirement(
-          executionKey,
-          ownerKey,
-          () => startRuntime(parsed, environment, traceId, turnCapabilities),
-          traceId,
-          incoming.abortSignal,
-          nativeTurnId,
-          nativeIdentity.threadId,
-          chatGptInstructionLineage(parsed),
-        );
-        const roundKey = chatGptTurnRoundKey(parsed);
+        const nativeRoundKey = chatGptTurnRoundKey(parsed);
+        // Existing in-process ownership and replay remain authoritative. Persistent
+        // recovery is opt-in for automatic response turns until the retained
+        // conversation/compaction and manual ownership contracts are validated.
+        const journalPath = !parsed._compactionRequest ? configuredJournalPath : undefined;
+        const journalRoundKey = journalPath ? durableRoundKey(parsed, nativeRoundKey) : nativeRoundKey;
+        const roundKey = journalRoundKey;
+        const summary = journalPath ? latestCompactionSummary(parsed, nativeIdentity) : undefined;
+        const compactionHash = summary ? durableCompactionHash(summary.summary) : undefined;
+        let journalActive = false;
+        let publishPreservedFinal = false;
+        const emitRecoveryFailure = (error: ChatGptWebAdapterError): void => emit({
+          type: "error", message: error.message, status: error.status,
+          errorType: error.errorType, code: error.code, retryable: false,
+        });
+        const journalWrite = <T>(write: (journal: ChatGptExecutionJournal) => T): T | undefined => {
+          if (!durableJournal || !journalActive) return undefined;
+          try { return write(durableJournal); }
+          catch (cause) {
+            journalActive = false;
+            throw executionJournalError(cause);
+          }
+        };
+        if (journalPath) {
+          let recovery: ExecutionRecovery | undefined;
+          try {
+            durableJournal = new ChatGptExecutionJournal(resolve(expandUserPath(journalPath)));
+            if (!chatGptTurnSessions.find(executionKey)) {
+              recovery = durableJournal.recover(executionKey, journalRoundKey, Date.now(), compactionHash);
+            }
+          } catch (cause) {
+            emitRecoveryFailure(executionJournalError(cause));
+            return;
+          }
+          if (recovery?.kind === "replay") {
+            replayEvents(recovery.events, emit);
+            chatGptWebTurnRetryPolicy.clear(retryKey);
+            return;
+          }
+          if (recovery && recovery.kind !== "missing" && recovery.kind !== "retryable") {
+            emitRecoveryFailure(executionRecoveryError(recovery));
+            return;
+          }
+        }
+        let session: ChatGptTurnSession;
+        try {
+          session = await chatGptTurnSessions.getOrCreateAfterOwnerRetirement(
+            executionKey,
+            ownerKey,
+            () => {
+              if (durableJournal) {
+                let claimed: boolean;
+                try { claimed = durableJournal.claim(executionKey, Date.now(), journalRoundKey, compactionHash); }
+                catch (cause) { throw executionJournalError(cause); }
+                if (!claimed) throw executionRecoveryError({ kind: "interrupted", pendingCallIds: [] });
+              }
+              const runtime = startRuntime(parsed, environment, traceId, turnCapabilities);
+              if (durableJournal) runtime.executionJournalId = executionKey;
+              return runtime;
+            },
+            traceId,
+            incoming.abortSignal,
+            nativeTurnId,
+            nativeIdentity.threadId,
+            chatGptInstructionLineage(parsed),
+          );
+        } catch (error) {
+          if (error instanceof ChatGptWebAdapterError && (
+            error.code === "chatgpt_execution_recovery_required" || error.code === "chatgpt_execution_journal_unavailable"
+          )) {
+            emitRecoveryFailure(error);
+            return;
+          }
+          throw error;
+        }
         const emitRoundEvents = (events: readonly AdapterEvent[]): void => {
           // Journal the complete synchronous event batch before touching the HTTP observer. If the
           // observer disconnects midway through emission, an exact reconnect can replay the entire
           // canonical batch instead of losing the already-drained tail.
+          const terminal = events.at(-1);
+          if ((terminal?.type === "done" && terminal.endTurn === true && terminal.stopReason === "stop")
+            || (terminal?.type === "error" && terminal.retryable === false)) {
+            if (publishPreservedFinal && !journalActive) {
+              try { durableJournal!.finish(executionKey, journalRoundKey, [...session.roundEvents(roundKey), ...events], Date.now(), compactionHash); }
+              catch (cause) { publishPreservedFinal = false; throw executionJournalError(cause); }
+              publishPreservedFinal = false;
+            } else {
+              journalWrite(journal => journal.finish(executionKey, journalRoundKey, [...session.roundEvents(roundKey), ...events], Date.now(), compactionHash));
+            }
+            journalActive = false;
+          }
           session.appendRoundEvents(roundKey, events);
           for (const event of events) emit(event);
         };
@@ -1280,6 +1426,30 @@ export function createChatGptWebAdapter(
         let awaitingRuntime = false;
         try {
           await session.runExclusive(async () => {
+            if (durableJournal) {
+              try {
+                const recovery = durableJournal.recover(executionKey, journalRoundKey, Date.now(), compactionHash);
+                if (recovery.kind === "replay") {
+                  replayEvents(recovery.events, emit);
+                  chatGptWebTurnRetryPolicy.clear(retryKey);
+                  return;
+                }
+                journalActive = !!session.runtime.executionJournalId && durableJournal.isActive(executionKey, compactionHash);
+                publishPreservedFinal = !!session.runtime.executionJournalId && durableJournal.canPublishPreservedFinal(executionKey, compactionHash)
+                  && session.settledOutcome()?.type === "final";
+                if (!journalActive && !publishPreservedFinal && !session.roundHasTerminalEvent(roundKey)) {
+                  emitRecoveryFailure(executionRecoveryError(recovery));
+                  return;
+                }
+                if (!session.bindDurableRound(nativeRoundKey, journalRoundKey)) {
+                  emitRecoveryFailure(executionRecoveryError({ kind: "interrupted", pendingCallIds: [] }));
+                  return;
+                }
+              } catch (cause) {
+                if (cause instanceof ChatGptObserverDisconnected) throw cause;
+                throw executionJournalError(cause);
+              }
+            }
             const replay = session.roundEvents(roundKey);
             replayEvents(replay, emit);
             if (session.roundCompleted(roundKey)) {
@@ -1318,6 +1488,10 @@ export function createChatGptWebAdapter(
                 throw new Error("ChatGPT browser Markdown stream did not reproduce the completed answer");
               }
               structuredOutputValidator?.(settled.answer);
+              if (unstructuredCompactionAlias && unstructuredCompactionSource) {
+                await withAbort(session.physicalSettlement, incoming.abortSignal);
+                commitCompactionSource(unstructuredCompactionSource, unstructuredCompactionAlias, settled.answer, false);
+              }
               if (bufferStructuredOutput) {
                 emitRoundBatch(buffer => emitTextDeltas([settled.answer], buffer));
               }
@@ -1358,6 +1532,7 @@ export function createChatGptWebAdapter(
                   throw new Error(`Codex returned ${results.length} of ${outstanding.length} results for a parallel ChatGPT tool batch`);
                 }
                 for (const message of results) {
+                  journalWrite(journal => journal.recordResult(executionKey, message.toolCallId));
                   await broker.completeTool(turnToken, message.toolCallId, brokerResult(message));
                   session.runtime.externalProgress.recordToolResult();
                   session.runtime.trace.recordProgress();
@@ -1429,6 +1604,10 @@ export function createChatGptWebAdapter(
                   throw new Error("ChatGPT browser Markdown stream did not reproduce the completed answer");
                 }
                 structuredOutputValidator?.(completedOutcome.answer);
+                if (unstructuredCompactionAlias && unstructuredCompactionSource) {
+                  await withAbort(session.physicalSettlement, incoming.abortSignal);
+                  commitCompactionSource(unstructuredCompactionSource, unstructuredCompactionAlias, completedOutcome.answer, false);
+                }
                 if (bufferStructuredOutput) {
                   emitRoundBatch(buffer => emitTextDeltas([completedOutcome.answer], buffer));
                 }
@@ -1491,6 +1670,7 @@ export function createChatGptWebAdapter(
                   return;
                 }
                 validateBatchTools(parsed, next.requests);
+                journalWrite(journal => journal.recordToolBatch(executionKey, next.requests.map(request => request.callId)));
                 session.setOutstanding(next.requests, roundReasoning, session.roundEvents(roundKey));
                 emitRoundBatch(buffer => emitToolBatch(
                   next.requests,
@@ -1521,13 +1701,47 @@ export function createChatGptWebAdapter(
           // browser has failed, its cause takes precedence over the cleanup's token error.
           // Validation and result-delivery failures never enter this branch.
           const settled = awaitingRuntime ? session.settledOutcome() : undefined;
-          if (settled?.type === "error") error = settled.error;
+          if (settled?.type === "error" && !(error instanceof ChatGptWebAdapterError
+            && error.code === "chatgpt_execution_journal_unavailable")) error = settled.error;
           const turnError = submittedTurnFailure(session, error, parsed);
-          const handledError = turnError instanceof ChatGptWebAdapterError && turnError.retryable
+          let handledError = turnError instanceof ChatGptWebAdapterError && turnError.retryable
             ? chatGptWebTurnRetryPolicy.recordRetryableFailure(retryKey, turnError)
             : turnError;
           if (!(turnError instanceof ChatGptWebAdapterError && turnError.retryable)) {
             chatGptWebTurnRetryPolicy.clear(retryKey);
+          }
+          if (journalActive && handledError instanceof ChatGptWebAdapterError && handledError.retryable) {
+            try {
+              const canonicalCallIds = parsed.context.messages
+                .filter((message): message is CodexToolResultMessage => message.role === "toolResult")
+                .map(message => message.toolCallId);
+              const safeRetry = journalWrite(journal => journal.prepareRetry(executionKey, journalRoundKey, canonicalCallIds));
+              if (safeRetry) journalActive = false;
+              else handledError = executionRecoveryError({ kind: "interrupted", pendingCallIds: [] });
+            } catch (cause) {
+              handledError = cause instanceof ChatGptWebAdapterError ? cause : executionJournalError(cause);
+            }
+          } else if (journalActive && !(handledError instanceof ChatGptWebAdapterError)
+            && session.runtime.submission?.phase === "prepared") {
+            try {
+              if (journalWrite(journal => journal.releaseUnsubmitted(executionKey))) journalActive = false;
+            } catch (cause) {
+              handledError = cause instanceof ChatGptWebAdapterError ? cause : executionJournalError(cause);
+            }
+          }
+          const retireAfterJournalFailure = (cause: ChatGptWebAdapterError): void => {
+            // A failed durable write cannot authorize replay from the in-memory
+            // round. Leave the persistent identity intact for reconciliation.
+            journalActive = false;
+            publishPreservedFinal = false;
+            chatGptTurnSessions.retire(executionKey, session);
+            chatGptWebTurnRetryPolicy.clear(retryKey);
+            emitRecoveryFailure(cause);
+          };
+          if (handledError instanceof ChatGptWebAdapterError
+            && handledError.code === "chatgpt_execution_journal_unavailable") {
+            retireAfterJournalFailure(handledError);
+            return;
           }
           if (handledError instanceof ChatGptWebAdapterError && !handledError.retryable) {
             // A deterministic request failure remains replayable so a native reconnect cannot burn
@@ -1542,14 +1756,19 @@ export function createChatGptWebAdapter(
             void session.runtime.token.then(turnToken => broker.revoke(turnToken)).catch(() => {});
           }
           if (handledError instanceof ChatGptWebAdapterError) {
-            emitRoundEvent({
+            try { emitRoundEvent({
               type: "error",
               message: handledError.message,
               status: handledError.status,
               errorType: handledError.errorType,
               code: handledError.code,
               retryable: handledError.retryable,
-            });
+            }); } catch (cause) {
+              if (!(cause instanceof ChatGptWebAdapterError)
+                || cause.code !== "chatgpt_execution_journal_unavailable") throw cause;
+              retireAfterJournalFailure(cause);
+              return;
+            }
             session.completeRound(roundKey);
             return;
           }
@@ -1572,6 +1791,7 @@ export function createChatGptWebAdapter(
         await runChatGptWebTurn();
       } finally {
         clearInterval(heartbeat);
+        durableJournal?.close();
       }
     },
   };

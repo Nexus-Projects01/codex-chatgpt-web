@@ -19,6 +19,7 @@ import {
 } from "../src/adapters/chatgpt-web/native-compaction-control";
 import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt, withoutSupersededModelSwitchContracts } from "../src/adapters/chatgpt-web/prompt";
 import { MAX_CHATGPT_WEB_TURN_RETRIES } from "../src/adapters/chatgpt-web/retry-policy";
+import { ChatGptExecutionJournal } from "../src/adapters/chatgpt-web/execution-journal";
 import { ChatGptTextFeed, ChatGptTraceFeed, ChatGptTurnSessions, chatGptCompactionSourceExecutionKey, chatGptInstructionLineage, chatGptThreadOwnershipKey, chatGptTurnExecutionKey, chatGptTurnSessions } from "../src/adapters/chatgpt-web/turn-execution";
 import { callTurnBroker, TurnBroker, RemoteTurnBroker, type BrokerToolResult } from "../src/adapters/chatgpt-web/turn-broker";
 import { ChatGptExternalTurnProgress, ChatGptMirroredTurnProgress, chatGptExternalProgressIsLive, chatGptExternalToolCallsAreInFlight } from "../src/adapters/chatgpt-web/turn-progress";
@@ -1246,6 +1247,252 @@ describe("ChatGPT outer-native harness v4", () => {
     }
   });
 
+  test.each([false, true])("durable final replay survives registry retirement (observer disconnected: %s)", async disconnect => {
+    const socketPath = brokerTestEndpoint(`cgw-durable-replay-${process.pid}-${Date.now()}`);
+    const provider: CodexProviderConfig = {
+      adapter: "chatgpt-web",
+      baseUrl: `browser://chatgpt-durable-replay-${disconnect}-${Date.now()}`,
+      chatgptWeb: {
+        brokerSocketPath: socketPath, localToolsEnabled: false,
+        solAvailable: true, extraHighAvailable: true, proAvailable: true,
+        executionJournalStatePath: join(tempRoot, `durable-replay-${disconnect}.sqlite`),
+      },
+    };
+    const worker = ChatGptBrowserWorker.forProvider(provider);
+    const originalRun = worker.run;
+    let browserStarts = 0;
+    worker.run = async turn => {
+      browserStarts++;
+      await turn.onSendActivated?.();
+      await turn.onSubmitted?.();
+      turn.onTextDelta("Durable answer");
+      return "Durable answer";
+    };
+    const request = rawWireRequest(environmentXml);
+    const executionKey = `${chatGptWebExecutionNamespace(provider)}:${chatGptTurnExecutionKey(request)}`;
+    try {
+      const first: AdapterEvent[] = [];
+      const initial = createChatGptWebAdapter(provider).runTurn!(request,
+        { headers: new Headers() }, event => {
+          first.push(event);
+          if (disconnect && event.type === "done") throw new Error("observer disconnected");
+        });
+      if (disconnect) await expect(initial).rejects.toThrow();
+      else await initial;
+      expect(first.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
+      const changedInMemory = rawWireRequest(environmentXml);
+      changedInMemory.options.verbosity = "high";
+      const rejectedInMemory: AdapterEvent[] = [];
+      await createChatGptWebAdapter(provider).runTurn!(changedInMemory,
+        { headers: new Headers() }, event => rejectedInMemory.push(event));
+      expect(rejectedInMemory.at(-1)).toMatchObject({
+        type: "error", code: "chatgpt_execution_recovery_required", retryable: false,
+      });
+      expect(browserStarts).toBe(1);
+      await chatGptTurnSessions.retireAndWait(executionKey);
+      expect(chatGptTurnSessions.find(executionKey)).toBeUndefined();
+      const replay: AdapterEvent[] = [];
+      await createChatGptWebAdapter(provider).runTurn!(rawWireRequest(environmentXml),
+        { headers: new Headers() }, event => replay.push(event));
+      expect(replay.filter(event => event.type !== "heartbeat"))
+        .toEqual(first.filter(event => event.type !== "heartbeat"));
+      expect(browserStarts).toBe(1);
+
+      const changed = rawWireRequest(environmentXml);
+      changed.options.verbosity = "high";
+      const rejected: AdapterEvent[] = [];
+      await createChatGptWebAdapter(provider).runTurn!(changed,
+        { headers: new Headers() }, event => rejected.push(event));
+      expect(rejected.at(-1)).toMatchObject({
+        type: "error", code: "chatgpt_execution_recovery_required", retryable: false,
+      });
+      expect(browserStarts).toBe(1);
+    } finally {
+      worker.run = originalRun;
+      await chatGptTurnSessions.retireAndWait(executionKey);
+      await TurnBroker.forSocket(socketPath).close();
+    }
+  });
+
+  test("browser-only compaction retires an old durable response and authorizes its exact continuation", async () => {
+    const provider: CodexProviderConfig = {
+      adapter: "chatgpt-web", baseUrl: `browser://journal-readonly-compact-${Date.now()}`,
+      chatgptWeb: { localToolsEnabled: false, solAvailable: true,
+        executionJournalStatePath: join(tempRoot, "journal-readonly-compact.sqlite") },
+    };
+    const worker = ChatGptBrowserWorker.forProvider(provider);
+    const originalRun = worker.run;
+    let browserStarts = 0;
+    worker.run = async turn => {
+      const answer = ["old answer", "completed summary", "new answer"][browserStarts++]!;
+      turn.onTextDelta(answer);
+      return answer;
+    };
+    const adapter = createChatGptWebAdapter(provider);
+    const run = async (request: CodexParsedRequest) => {
+      const events: AdapterEvent[] = [];
+      await adapter.runTurn!(request, { headers: new Headers() }, event => events.push(event));
+      return events;
+    };
+    const continuation = (summary: string) => {
+      const request = rawWireRequest(environmentXml);
+      const content = `${SUMMARY_PREFIX}\n${summary}`;
+      request.context.messages.push({ role: "user", content, timestamp: 5 });
+      (request._rawBody as { input: unknown[] }).input.push({ type: "message", role: "user", content });
+      return request;
+    };
+    try {
+      expect((await run(rawWireRequest(environmentXml))).at(-1)).toMatchObject({ type: "done" });
+      const compact = rawWireRequest(environmentXml);
+      compact._compactionRequest = true;
+      const summaryEvents = await run(compact);
+      expect(summaryEvents.at(-1)).toMatchObject({ type: "done" });
+      expect(browserStarts).toBe(2);
+      expect((await run(continuation("changed summary"))).at(-1)).toMatchObject({ type: "error", code: "chatgpt_execution_recovery_required" });
+      expect(browserStarts).toBe(2);
+      const continued = await run(continuation("completed summary"));
+      expect(continued.at(-1)).toMatchObject({ type: "done" });
+      expect(continued).toContainEqual({ type: "text_delta", phase: "final_answer", text: "new answer" });
+      expect(browserStarts).toBe(3);
+    } finally {
+      worker.run = originalRun;
+      await chatGptTurnSessions.retireAndWait(`${chatGptWebExecutionNamespace(provider)}:${chatGptTurnExecutionKey(rawWireRequest(environmentXml))}`);
+    }
+  });
+
+  test("an unavailable execution journal fails before starting a browser", async () => {
+    const provider: CodexProviderConfig = {
+      adapter: "chatgpt-web", baseUrl: `browser://journal-unavailable-${Date.now()}`,
+      chatgptWeb: { localToolsEnabled: false, solAvailable: true, executionJournalStatePath: tempRoot },
+    };
+    const worker = ChatGptBrowserWorker.forProvider(provider);
+    const originalRun = worker.run;
+    let browserStarts = 0;
+    worker.run = async () => { browserStarts++; return "unexpected"; };
+    try {
+      const events: AdapterEvent[] = [];
+      await createChatGptWebAdapter(provider).runTurn!(rawWireRequest(environmentXml), { headers: new Headers() }, event => events.push(event));
+      expect(events.at(-1)).toMatchObject({ type: "error", code: "chatgpt_execution_journal_unavailable", retryable: false });
+      expect(browserStarts).toBe(0);
+    } finally { worker.run = originalRun; }
+  });
+
+  test.each([false, true])("a failed terminal journal write retires the browser and prevents replay (browser error: %s)", async browserError => {
+    const provider: CodexProviderConfig = {
+      adapter: "chatgpt-web", baseUrl: `browser://journal-write-failure-${browserError}-${Date.now()}`,
+      chatgptWeb: { localToolsEnabled: false, solAvailable: true,
+        executionJournalStatePath: join(tempRoot, `journal-write-failure-${browserError}.sqlite`) },
+    };
+    const worker = ChatGptBrowserWorker.forProvider(provider);
+    const originalRun = worker.run;
+    let starts = 0;
+    worker.run = async turn => {
+      starts++;
+      await turn.onSendActivated?.();
+      await turn.onSubmitted?.();
+      if (browserError) throw new Error("Browser failed after submission");
+      turn.onTextDelta("Uncommitted answer");
+      return "Uncommitted answer";
+    };
+    const finish = spyOn(ChatGptExecutionJournal.prototype, "finish").mockImplementation(() => {
+      throw new Error("Simulated disk failure");
+    });
+    const request = rawWireRequest(environmentXml);
+    const executionKey = `${chatGptWebExecutionNamespace(provider)}:${chatGptTurnExecutionKey(request)}`;
+    try {
+      const first: AdapterEvent[] = [];
+      await createChatGptWebAdapter(provider).runTurn!(request,
+        { headers: new Headers() }, event => first.push(event));
+      expect(first.at(-1)).toMatchObject({ type: "error", status: 503,
+        code: "chatgpt_execution_journal_unavailable", retryable: false });
+      expect(first.some(event => event.type === "done")).toBeFalse();
+      expect(chatGptTurnSessions.find(executionKey)).toBeUndefined();
+      finish.mockRestore();
+      const replay: AdapterEvent[] = [];
+      await createChatGptWebAdapter(provider).runTurn!(rawWireRequest(environmentXml),
+        { headers: new Headers() }, event => replay.push(event));
+      expect(replay.at(-1)).toMatchObject({ type: "error", code: "chatgpt_execution_recovery_required" });
+      expect(starts).toBe(1);
+    } finally {
+      finish.mockRestore();
+      worker.run = originalRun;
+      await chatGptTurnSessions.retireAndWait(executionKey);
+    }
+  });
+
+  test("a durable journal prevents another browser submission after an unresolved tool round", async () => {
+    const socketPath = brokerTestEndpoint(`cgw-durable-pending-${process.pid}-${Date.now()}`);
+    const provider: CodexProviderConfig = {
+      adapter: "chatgpt-web",
+      baseUrl: `browser://durable-pending-${Date.now()}`,
+      chatgptWeb: {
+        ...toolCapabilities, brokerSocketPath: socketPath,
+        executionJournalStatePath: join(tempRoot, "durable-pending.sqlite"),
+      },
+    };
+    const broker = TurnBroker.forSocket(socketPath);
+    const worker = ChatGptBrowserWorker.forProvider(provider);
+    const originalRun = worker.run;
+    let starts = 0;
+    let invocations = 0;
+    worker.run = async turn => {
+      starts++;
+      const prepared = await turn.prepare();
+      try {
+        await turn.onSendActivated?.();
+        await turn.onSubmitted?.();
+        const token = prepared.text.match(/turn_token (turn_[A-Za-z0-9_-]+)/)?.[1];
+        if (!token) throw new Error("turn token missing");
+        const { bindingId } = await callTurnBroker<{ bindingId: string }>(socketPath, { method: "claim", token });
+        await invokeAfterBrowserBoundary(turn, () => {
+          invocations++;
+          return callTurnBroker<BrokerToolResult>(socketPath, {
+            method: "invoke", bindingId, wireName: "exec_command",
+            arguments: { cmd: "record-once", workdir: tempRoot },
+          }, 5_000);
+        });
+        return "Unexpected completion";
+      } finally { prepared.release(); }
+    };
+    const request = rawWireRequest(environmentXml);
+    const executionKey = `${chatGptWebExecutionNamespace(provider)}:${chatGptTurnExecutionKey(request)}`;
+    try {
+      const first: AdapterEvent[] = [];
+      await createChatGptWebAdapter(provider, { broker }).runTurn!(request,
+        { headers: new Headers() }, event => first.push(event));
+      expect(first.at(-1)).toMatchObject({ type: "done", stopReason: "tool_use", endTurn: false });
+      const tool = first.find((event): event is Extract<AdapterEvent, { type: "tool_call_start" }> =>
+        event.type === "tool_call_start");
+      expect(tool).toBeDefined();
+      const changed = rawWireRequest(environmentXml);
+      changed.options.verbosity = "high";
+      const changedEvents: AdapterEvent[] = [];
+      await createChatGptWebAdapter(provider, { broker }).runTurn!(changed,
+        { headers: new Headers() }, event => changedEvents.push(event));
+      expect(changedEvents.at(-1)).toMatchObject({ type: "error", code: "chatgpt_execution_recovery_required" });
+      expect(changedEvents.some(event => event.type === "tool_call_start")).toBeFalse();
+      const exact: AdapterEvent[] = [];
+      await createChatGptWebAdapter(provider, { broker }).runTurn!(request,
+        { headers: new Headers() }, event => exact.push(event));
+      expect(exact.filter(event => event.type !== "heartbeat"))
+        .toEqual(first.filter(event => event.type !== "heartbeat"));
+      await chatGptTurnSessions.retireAndWait(executionKey);
+      const replays: AdapterEvent[] = [];
+      await createChatGptWebAdapter(provider, { broker }).runTurn!(request,
+        { headers: new Headers() }, event => replays.push(event));
+      expect(replays.at(-1)).toMatchObject({
+        type: "error", code: "chatgpt_execution_recovery_required", retryable: false,
+      });
+      expect(replays.some(event => event.type === "tool_call_start")).toBeFalse();
+      expect(starts).toBe(1);
+      expect(invocations).toBe(1);
+    } finally {
+      worker.run = originalRun;
+      await chatGptTurnSessions.retireAndWait(executionKey);
+      await broker.close();
+    }
+  });
+
   test("an observer failure in the middle of a drained text batch loses no reconnect data", async () => {
     const provider: CodexProviderConfig = {
       adapter: "chatgpt-web",
@@ -1521,12 +1768,14 @@ describe("ChatGPT outer-native harness v4", () => {
     }
   });
 
-  test.each(["pending", "completed", "late-result"] as const)(
-    "delivery timeout retries only after a dispatched tool has a canonical result (%s)", async resultState => {
+  test.each((["pending", "completed", "late-result"] as const).flatMap(resultState =>
+    [false, true].map(durable => ({ resultState, durable }))))(
+    "delivery timeout retries only after a dispatched tool has a canonical result ($resultState, durable $durable)", async ({ resultState, durable }) => {
     const socketPath = brokerTestEndpoint(`cgw-delivery-${process.pid}-${Date.now()}`);
     const provider: CodexProviderConfig = {
-      adapter: "chatgpt-web", baseUrl: `browser://delivery-${resultState}-${Date.now()}`,
-      chatgptWeb: { brokerSocketPath: socketPath, ...toolCapabilities },
+      adapter: "chatgpt-web", baseUrl: `browser://delivery-${resultState}-${durable}-${Date.now()}`,
+      chatgptWeb: { brokerSocketPath: socketPath, ...toolCapabilities,
+        ...(durable ? { executionJournalStatePath: join(tempRoot, `delivery-${resultState}.sqlite`) } : {}) },
     };
     const broker = TurnBroker.forSocket(socketPath);
     const completeTool = spyOn(broker, "completeTool");
@@ -2797,7 +3046,7 @@ describe("ChatGPT outer-native harness v4", () => {
     }
   });
 
-  test("replays an ordinary post-tool final after one retained structured compaction handoff", async () => {
+  test.each([[false, false], [true, false], [false, true], [true, true]] as const)("continues after one retained structured compaction handoff (journal=%s, intercepted=%s)", async (durable, intercepted) => {
     const socketPath = brokerTestEndpoint(`cgw-h3-adapter-${process.pid}-${Date.now()}`);
     const provider: CodexProviderConfig = {
       adapter: "chatgpt-web",
@@ -2806,6 +3055,7 @@ describe("ChatGPT outer-native harness v4", () => {
         appName: "Codex app",
         browserHost: "launcher",
         browserHostDescriptorPath: join(tempRoot, "active-compact-launcher.json"),
+        ...(durable ? { executionJournalStatePath: join(tempRoot, `active-compact-journal-${intercepted}.sqlite`) } : {}),
         brokerSocketPath: socketPath,
         turnTimeoutMs: 30_000,
         localToolsEnabled: true,
@@ -2850,6 +3100,10 @@ describe("ChatGPT outer-native harness v4", () => {
         const claimed = await callTurnBroker<{ bindingId: string }>(socketPath, { method: "claim", token });
         if (prepared.text.includes("The project was inspected and the pending command completed.")) {
           continuationTurnToken = token;
+          if (intercepted) {
+            turn.onTextDelta("new browser final after compaction");
+            return "new browser final after compaction";
+          }
           turn.onReasoningSummary?.("Resumed from the compacted Codex history");
           const nativeResult = await invokeAfterBrowserBoundary(turn, () => callTurnBroker<BrokerToolResult>(socketPath, {
             method: "invoke",
@@ -2877,6 +3131,15 @@ describe("ChatGPT outer-native harness v4", () => {
         }, 30_000));
         originalBrowserReceivedToolResult = true;
         if (JSON.stringify(nativeResult.content).includes(CODEX_ACTIVE_COMPACTION_REQUEST_MARKER)) {
+          originalBrowserStopped = true;
+          return "Stopped for the pending retained compaction handoff";
+        }
+        if (intercepted) {
+          const interruption = await callTurnBroker<BrokerToolResult>(socketPath, {
+            method: "invoke", bindingId: claimed.bindingId, wireName: "exec_command", freeform: false,
+            arguments: { cmd: "git status --short", workdir: tempRoot },
+          }, 30_000);
+          expect(JSON.stringify(interruption.content)).toContain(CODEX_ACTIVE_COMPACTION_REQUEST_MARKER);
           originalBrowserStopped = true;
           return "Stopped for the pending retained compaction handoff";
         }
@@ -2968,24 +3231,27 @@ describe("ChatGPT outer-native harness v4", () => {
       expect(browserStarts).toBe(2);
 
       const secondRequest = rawWireRequest(environmentXml);
+      const summaryText = compactEvents.filter((event): event is Extract<AdapterEvent, { type: "text_delta" }> => event.type === "text_delta")
+        .map(event => event.text).join("");
       secondRequest.context.messages.push({
         role: "user",
-        content: `${SUMMARY_PREFIX}\nThe project was inspected and the pending command completed.`,
+        content: `${SUMMARY_PREFIX}\n${summaryText}`,
         timestamp: 5,
       });
       ((secondRequest._rawBody as { input: unknown[] }).input).push({
         type: "message",
         role: "user",
-        content: [{ type: "input_text", text: `${SUMMARY_PREFIX}\nThe project was inspected and the pending command completed.` }],
+        content: [{ type: "input_text", text: `${SUMMARY_PREFIX}\n${summaryText}` }],
       });
       await adapter.runTurn!(secondRequest, { headers: new Headers() }, event => secondEvents.push(event));
-      expect(browserStarts).toBe(2);
-      expect(continuationTurnToken).toBe("");
+      expect(browserStarts).toBe(intercepted ? 3 : 2);
+      if (intercepted) expect(continuationTurnToken).not.toBe("");
+      else expect(continuationTurnToken).toBe("");
       expect(originalTurnToken).not.toBe("");
       expect(secondEvents.find(event => event.type === "tool_call_start")).toBeUndefined();
       expect(secondEvents.filter((event): event is Extract<AdapterEvent, { type: "text_delta" }> => event.type === "text_delta")
         .map(event => event.text).join(""))
-        .toBe(`ordinary browser final with ${tempRoot}`);
+        .toBe(intercepted ? "new browser final after compaction" : `ordinary browser final with ${tempRoot}`);
       const finalDone = secondEvents.at(-1) as Extract<AdapterEvent, { type: "done" }>;
       expect(finalDone).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
       expect(finalDone.usage?.estimated).toBe(true);
@@ -2994,8 +3260,12 @@ describe("ChatGPT outer-native harness v4", () => {
       expect(finalDone.usage!.inputTokens).toBeGreaterThan(firstDone.usage!.inputTokens);
 
       const replayEvents: AdapterEvent[] = [];
+      if (durable) {
+        const continuationKey = `${chatGptWebExecutionNamespace(provider)}:${chatGptTurnExecutionKey(secondRequest)}`;
+        await chatGptTurnSessions.retireAndWait(continuationKey);
+      }
       await adapter.runTurn!(secondRequest, { headers: new Headers() }, event => replayEvents.push(event));
-      expect(browserStarts).toBe(2);
+      expect(browserStarts).toBe(intercepted ? 3 : 2);
       expect(replayEvents).toEqual(secondEvents);
     } finally {
       (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;

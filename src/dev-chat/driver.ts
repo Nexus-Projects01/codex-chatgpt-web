@@ -396,6 +396,9 @@ export function createLauncherDevAdapter(
       browserDiagnosticsPath: join(runtimeStateRoot, "diagnostics", "browser-turns"),
       threadEnvironmentStatePath: join(runtimeStateRoot, "thread-environments.json"),
       lunaCheckpointStatePath: join(runtimeStateRoot, "luna-checkpoints.json"),
+      ...(provider.chatgptWeb?.executionJournalStatePath
+        ? { executionJournalStatePath: join(runtimeStateRoot, "execution-journal.sqlite") }
+        : {}),
       turnTimeoutMs: 60 * 60_000,
       experimentalSkillAttachments: config.experimentalSkillAttachments,
       experimentalFreshConversationPerTurn: config.experimentalFreshConversationPerTurn,

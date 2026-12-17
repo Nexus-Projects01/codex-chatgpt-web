@@ -164,6 +164,16 @@ function acceptedCheckpoint(
   const key = scope(parsed, identity);
   const checkpoint = key ? checkpoints.get(key) : undefined;
   if (!key || !checkpoint) return undefined;
+  const latest = latestCompactionSummary(parsed, identity);
+  return latest && acceptsSummary(key, checkpoint, latest.summary)
+    ? { checkpoint, summaryIndex: latest.summaryIndex } : undefined;
+}
+
+/** Extract the latest native summary without inferring that a handoff was accepted. */
+export function latestCompactionSummary(
+  parsed: CodexParsedRequest,
+  identity: ChatGptTurnIdentity,
+): { summary: string; summaryIndex: number } | undefined {
   const input = (parsed._rawBody as { input?: unknown[] } | undefined)?.input;
   if (!Array.isArray(input)) return undefined;
   for (let index = input.length - 1; index >= 0; index -= 1) {
@@ -181,7 +191,7 @@ function acceptedCheckpoint(
     }
     const owner = (item.internal_chat_message_metadata_passthrough as { turn_id?: unknown } | undefined)?.turn_id;
     if (owner !== undefined && owner !== identity.turnId) return undefined;
-    return summary !== null && acceptsSummary(key, checkpoint, summary) ? { checkpoint, summaryIndex: index } : undefined;
+    return summary !== null ? { summary, summaryIndex: index } : undefined;
   }
   return undefined;
 }

@@ -167,6 +167,7 @@ export async function settleActiveCompactionSource(
   source: ChatGptTurnSession,
   broker: TurnBroker,
   signal?: AbortSignal,
+  recordCanonicalResult?: (callId: string) => void,
 ): Promise<{ answer: string; compactionInstructionDelivered: boolean }> {
   return source.runExclusive(async () => {
     if (signal?.aborted) {
@@ -189,6 +190,7 @@ export async function settleActiveCompactionSource(
       broker.requestCompaction(token, interruptedByActiveCompaction(), () => source.runtime.trace.recordProgress());
       for (const request of outstanding) {
         const result = results.get(request.callId)!;
+        recordCanonicalResult?.(request.callId);
         await broker.completeTool(
           token,
           request.callId,

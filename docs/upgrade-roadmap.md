@@ -43,13 +43,29 @@ A retenção remove os IDs mais antigos, preserva os prefixos de históricos viv
 - Launcher: 441 aprovados, 4 ignorados, 3 falhas. Duas apresentaram EPERM ao criar links simbólicos em `launcher/tests/runtime-host.test.cjs`; a outra encontrou restrição da política de execução do PowerShell no teste do instalador Windows.
 - A equivalência com a versão-base para todas as falhas ambientais ainda não foi verificada de forma independente. Nenhuma dessas falhas foi uma asserção do armazenamento SQLite. A validação multiplataforma continua pendente.
 
+## Fase 2 — recuperação de sessões e identidade de ferramentas (experimental)
+
+O journal SQLite registra a identidade da execução antes de iniciar o navegador, os IDs de chamadas antes de expô-las ao Codex e o recebimento dos resultados canônicos antes de entregá-los ao broker. Usa WAL com `synchronous=FULL`. Após perda da sessão em memória, uma rodada terminal retida pode ser reproduzida somente para a mesma identidade, entrada e opções, sem nova submissão ao navegador. Rodadas com invocações não são reproduzidas a partir do banco. Uma execução interrompida ou com resultados incertos exige reconciliação explícita; a retentativa automática só é permitida quando a falha foi classificada como recuperável e há evidência dos resultados de todas as chamadas despachadas. O orçamento persistido admite até três retentativas automáticas, quatro tentativas no total.
+
+A compactação comprovada após o encerramento físico da sessão anterior autoriza a continuação com o hash do resumo exato e conserva os IDs das chamadas anteriores. Se o navegador já concluiu a resposta, a sessão ainda retida pode reaproveitar seu resultado. Não há restauração de abas, promessas, tokens, vínculos MCP ou ferramentas em andamento após reinício. O journal não garante execução única de efeitos externos nem deduplicação semântica entre revisões lógicas diferentes. A persistência de proveniência dos checkpoints continua na Fase 6. A geração é registrada, mas não há fencing de escritores concorrentes por geração; a implementação depende do encerramento físico e da serialização do proprietário no processo.
+
+O recurso fica desativado por padrão até validação em sessões reais. Para experimentar no PowerShell, configure `$env:CODEX_CHATGPT_WEB_EXECUTION_JOURNAL = '1'` somente no processo de desenvolvimento. O arquivo normal é `runtime/execution-journal.sqlite` dentro de `getConfigDir()`. O launcher DEV usa sua raiz de estado própria; o modo manual Zero Risk não utiliza o journal. Desativar a variável volta ao fluxo anterior, sem apagar o banco, mas também desativa as garantias adicionais de recuperação. Não altere a configuração durante uma execução pendente.
+
+Retenção padrão de sete dias, 2.048 identidades de execução e 64 MiB de dados lógicos de replay, com até 4.096 IDs de chamadas e 64 aliases por execução. A expiração de payloads não elimina identidades cujo estado ainda é incerto. A capacidade pode se esgotar e exigir intervenção; não há limpeza automática desses registros por idade. Não são gravados os argumentos ou resultados das ferramentas, somente suas identidades e a evidência de recebimento. Eventos de rodadas terminais elegíveis são retidos para reprodução; o orçamento não limita o tamanho físico do SQLite.
+
+### Validação da Fase 2
+
+- Suíte principal antes das últimas correções de tratamento de I/O e opções em memória: 1.193 aprovados, 128 ignorados, 2 falhas em 92 arquivos. As duas falhas são EPERM ao criar links simbólicos em `tests/codex-integration.test.ts`, também observadas na Fase 1. A equivalência independente com a base permanece pendente.
+- Após as correções: typecheck aprovado; 36 testes aprovados entre journal e layout do runtime (12 do journal e 24 de layout), 276 asserções; 17 testes focados no harness, 268 asserções, nenhuma falha. Cobrem reinício de processo, desconexão, opções divergentes, falha de gravação terminal, resultados pendentes, retentativas e compactação.
+- O teste de integração DEV com o journal explicitamente ativado também passou (1 teste, 5 asserções), usando navegador simulado e broker real. Os testes de integração de navegador são simulados; não houve validação em uma sessão autenticada ao vivo, medição de desempenho do journal ou nova execução completa após as correções finais.
+
 ## Próximas fases
 
 | Fase | Escopo | Estado |
 | --- | --- | --- |
 | 0 | Referência e benchmarks | Benchmark de persistência disponível |
 | 1 | SQLite, migração e retenção | Implementada; validação específica aprovada; suíte completa com ressalvas Windows |
-| 2 | Recuperação de sessões e deduplicação de ferramentas | Pendente |
+| 2 | Recuperação de sessões e deduplicação de ferramentas | Implementada experimentalmente; ativação manual e validação real pendente |
 | 3 | Streaming orientado a eventos e compatibilidade Windows | Pendente |
 | 4 | Agendamento e concorrência, mantendo cinco abas | Pendente |
 | 5 | Modularização de componentes extensos | Pendente |
